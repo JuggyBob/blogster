@@ -71,7 +71,7 @@ jobs:
           Copy-Item "assets/mascot/README.md" "$out/assets/mascot/README.md" -ErrorAction SilentlyContinue
 
       - name: Upload light portable artifact (exe only)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: Blogster-Windows-portable
           path: portable/
