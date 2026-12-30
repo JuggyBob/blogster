@@ -75,7 +75,10 @@ jobs:
         with:
           name: Blogster-Windows-portable
           path: portable/
-          archive: false
+          # compression-level 0 = store-only (no double-zip/re-compression
+          # of the bundle contents). NOTE: upload-artifact has no `archive`
+          # input in v4/v5 — this is the supported equivalent.
+          compression-level: 0
           if-no-files-found: error
 
       - name: Bundle tools (gh, git, ffmpeg, piper + voice, site clone)
