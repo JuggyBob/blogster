@@ -78,6 +78,12 @@ impl PortablePaths {
             self.bin_dir.join(name),
             self.bin_dir.join(name).join(format!("{name}.exe")),
             self.bin_dir.join(name).join(name),
+            // PortableGit / MinGit layout: bin/git/cmd/git.exe
+            self.bin_dir
+                .join(name)
+                .join("cmd")
+                .join(format!("{name}.exe")),
+            self.bin_dir.join(name).join("cmd").join(name),
         ];
         candidates.into_iter().find(|p| p.is_file())
     }

@@ -1,10 +1,27 @@
 name: Build Windows portable
 
-# Manual trigger only: go to the Actions tab -> "Build Windows portable"
-# -> Run workflow. Downloads appear under the run's Artifacts.
+# Manual trigger only: Actions tab -> "Build Windows portable" -> Run workflow.
+#   release_tag  : tag for the GitHub Release with the FULL bundle zip
+#   bundle_full  : also bundle gh/git/ffmpeg/piper + a fresh site clone
+# Outputs:
+#   - Artifact "Blogster-Windows-portable" (exe + folder skeleton, light)
+#   - Release asset "Blogster-Windows-FULL.zip" (everything included)
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag for the FULL bundle (created/updated)"
+        required: true
+        default: "v0.1.0"
+      bundle_full:
+        description: "Bundle gh/git/ffmpeg/piper + site clone into the release zip"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -52,11 +69,98 @@ jobs:
           Copy-Item $exe.FullName "$out/Blogster.exe"
           Copy-Item "bin/README.md" "$out/bin/README.md" -ErrorAction SilentlyContinue
           Copy-Item "assets/mascot/README.md" "$out/assets/mascot/README.md" -ErrorAction SilentlyContinue
-          Get-ChildItem -Recurse $out | Select-Object FullName
 
-      - name: Upload portable artifact
+      - name: Upload light portable artifact (exe only)
         uses: actions/upload-artifact@v4
         with:
           name: Blogster-Windows-portable
           path: portable/
           if-no-files-found: error
+
+      - name: Bundle tools (gh, git, ffmpeg, piper + voice, site clone)
+        if: ${{ inputs.bundle_full }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; "User-Agent" = "blogster-ci" }
+          function Get-LatestAsset($repo, $pattern) {
+            $rel = Invoke-RestMethod -Headers $headers "https://api.github.com/repos/$repo/releases/latest"
+            $asset = $rel.assets | Where-Object { $_.name -like $pattern } | Select-Object -First 1
+            if (-not $asset) { throw "No asset matching $pattern in $repo" }
+            return $asset.browser_download_url
+          }
+
+          # --- GitHub CLI (gh.exe) ---
+          Write-Host "Downloading gh..."
+          $ghUrl = Get-LatestAsset "cli/cli" "*windows_amd64.zip"
+          Invoke-WebRequest $ghUrl -OutFile gh.zip
+          Expand-Archive gh.zip -DestinationPath gh-extract -Force
+          $ghExe = Get-ChildItem -Recurse gh-extract -Filter "gh.exe" | Select-Object -First 1
+          Copy-Item $ghExe.FullName "portable/bin/gh.exe"
+
+          # --- Git (MinGit, portable) ---
+          Write-Host "Downloading MinGit..."
+          $gitUrl = Get-LatestAsset "git-for-windows/git" "MinGit-*-64-bit.zip"
+          New-Item -ItemType Directory -Force "portable/bin/git" | Out-Null
+          Invoke-WebRequest $gitUrl -OutFile mingit.zip
+          Expand-Archive mingit.zip -DestinationPath "portable/bin/git" -Force
+
+          # --- FFmpeg (BtbN static build; GPL — license file included) ---
+          Write-Host "Downloading ffmpeg..."
+          Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract -Force
+          $ff = Get-ChildItem -Recurse ffmpeg-extract -Filter "ffmpeg.exe" | Select-Object -First 1
+          $fp = Get-ChildItem -Recurse ffmpeg-extract -Filter "ffprobe.exe" | Select-Object -First 1
+          Copy-Item $ff.FullName "portable/bin/ffmpeg.exe"
+          if ($fp) { Copy-Item $fp.FullName "portable/bin/ffprobe.exe" }
+          $licSrc = Split-Path $ff.FullName -Parent | Split-Path -Parent
+          $lic = Get-ChildItem $licSrc -Filter "LICENSE*" | Select-Object -First 1
+          if ($lic) { Copy-Item $lic.FullName "portable/bin/FFMPEG-LICENSE.txt" }
+          @"
+          FFmpeg builds: https://github.com/BtbN/FFmpeg-Builds (GPLv3 build).
+          Source: https://ffmpeg.org/download.html — FFmpeg is licensed under the GPL;
+          this bundle includes the license text (FFMPEG-LICENSE.txt) where provided
+          by the build. GitHub CLI and Git are MIT/GPL-2.0 respectively; see each
+          project's upstream for details.
+          "@ | Set-Content "portable/bin/THIRD-PARTY-NOTICES.txt"
+
+          # --- Piper TTS + English voice ---
+          Write-Host "Downloading Piper + voice..."
+          $piperUrl = Get-LatestAsset "rhasspy/piper" "piper_windows_amd64.zip"
+          Invoke-WebRequest $piperUrl -OutFile piper.zip
+          New-Item -ItemType Directory -Force "portable/bin/piper/voices" | Out-Null
+          Expand-Archive piper.zip -DestinationPath "portable/bin/piper" -Force
+          $voicesBase = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium"
+          Invoke-WebRequest "$voicesBase/en_US-lessac-medium.onnx" -OutFile "portable/bin/piper/voices/en_US-lessac-medium.onnx"
+          Invoke-WebRequest "$voicesBase/en_US-lessac-medium.onnx.json" -OutFile "portable/bin/piper/voices/en_US-lessac-medium.onnx.json"
+
+          # --- Fresh clone of the journal site repo ---
+          Write-Host "Cloning site repo..."
+          git clone --depth 1 https://github.com/JuggyBob/juggybob.github.io "portable/site-repo"
+
+          Write-Host "Bundled tools:"
+          Get-ChildItem -Recurse portable/bin -Filter *.exe | ForEach-Object { $_.FullName.Replace("$PWD\portable\", "") }
+
+      - name: Zip FULL bundle
+        if: ${{ inputs.bundle_full }}
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "portable\*" -DestinationPath "Blogster-Windows-FULL.zip"
+          $size = (Get-Item "Blogster-Windows-FULL.zip").Length / 1MB
+          Write-Host "Blogster-Windows-FULL.zip = $([math]::Round($size,1)) MB"
+
+      - name: Publish GitHub Release with FULL zip
+        if: ${{ inputs.bundle_full }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: Blogster ${{ inputs.release_tag }}
+          body: |
+            Fully portable Blogster bundle: Blogster.exe + bundled gh, git,
+            ffmpeg, Piper TTS voice, and a fresh clone of the journal site
+            in `site-repo/`. Unzip anywhere, run Blogster.exe, sign in to
+            GitHub from the in-app prompt. Nothing installs, nothing writes
+            to %LOCALAPPDATA%.
+          files: Blogster-Windows-FULL.zip

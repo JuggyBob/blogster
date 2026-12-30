@@ -38,6 +38,20 @@ fn run_output(
 ) -> Result<std::process::Output, String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
+    // Portable-first PATH: put the bundled bin/ ahead of the system
+    // PATH so bundled git can find bundled gh (credential helper),
+    // ffmpeg can find ffprobe, etc., on any machine.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bin = dir.join("bin");
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let old = std::env::var("PATH").unwrap_or_default();
+            cmd.env(
+                "PATH",
+                format!("{}{bin}{sep}{old}", "", bin = bin.display()),
+            );
+        }
+    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -143,7 +157,9 @@ fn load_settings_cmd(state: tauri::State<'_, AppState>) -> Settings {
 
 #[tauri::command]
 fn save_settings_cmd(state: tauri::State<'_, AppState>, settings: Settings) -> Result<(), String> {
-    save_settings(&state.paths, &settings).map(|_| ()).map_err(|e| e.to_string())
+    save_settings(&state.paths, &settings)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
