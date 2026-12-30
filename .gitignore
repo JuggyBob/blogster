@@ -1,0 +1,18 @@
+target/
+src-tauri/target/
+portable/
+node_modules/
+dist/
+
+# Portable runtime state (lives beside the exe, never committed)
+settings/config.json
+data/*
+!data/.gitkeep
+temp/*
+!temp/.gitkeep
+site-repo/
+
+# Bundled tools (place your own copies in bin/)
+bin/*.exe
+bin/**/*.exe
+bin/piper/voices/*.onnx

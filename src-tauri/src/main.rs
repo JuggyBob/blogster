@@ -1,0 +1,967 @@
+// Blogster — portable Tauri shell.
+// All state lives beside the executable (see PortablePaths in
+// blogster-core). Nothing is written to %LOCALAPPDATA%/%APPDATA%:
+// the WebView2 user-data dir is redirected into ./data/webview2 and
+// every other path is derived from the exe directory.
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use blogster_core::publish::*;
+use blogster_core::store::*;
+use blogster_core::validate::*;
+use blogster_core::video::*;
+use blogster_core::PortablePaths;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[derive(Clone)]
+struct AppState {
+    paths: PortablePaths,
+}
+
+fn path_str(p: &Path) -> String {
+    p.to_string_lossy().to_string()
+}
+
+/// Resolve a tool: portable `bin/` copy first, else PATH lookup.
+fn tool_path(paths: &PortablePaths, name: &str) -> String {
+    if let Some(p) = paths.tool_path(name) {
+        return path_str(&p);
+    }
+    name.to_string()
+}
+
+fn run_output(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+) -> Result<std::process::Output, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.stdin(Stdio::null());
+    cmd.output().map_err(|e| {
+        format!("Could not run `{program}`: {e}. Is it installed (or placed in Blogster/bin/)?")
+    })
+}
+
+fn tail_text(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        s.to_string()
+    } else {
+        s[s.len() - max..].to_string()
+    }
+}
+
+fn combined(out: &std::process::Output) -> String {
+    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    s
+}
+
+// ---------------------------------------------------------------- commands
+
+#[tauri::command]
+fn bootstrap(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let paths = &state.paths;
+    paths.ensure_dirs().map_err(|e| e.to_string())?;
+    let settings = load_settings(paths);
+    let posts = list_posts(paths);
+    let gh = gh_status(paths);
+    Ok(serde_json::json!({
+        "root": path_str(&paths.root),
+        "settings": settings,
+        "siteRepo": path_str(&resolve_site_repo(paths, &settings)),
+        "siteRepoDefault": path_str(&paths.site_repo_dir),
+        "posts": posts,
+        "tags": all_tags(&list_posts(paths)),
+        "gh": gh,
+    }))
+}
+
+fn gh_status(paths: &PortablePaths) -> serde_json::Value {
+    let gh = tool_path(paths, "gh");
+    let found = if Path::new(&gh).is_absolute() {
+        Path::new(&gh).is_file()
+    } else {
+        true // PATH lookup; the run below tells us for sure
+    };
+    match run_output(&gh, &["auth".into(), "status".into()], None) {
+        Ok(out) => serde_json::json!({
+            "found": true,
+            "authed": out.status.success(),
+            "program": gh,
+            "detail": tail_text(&combined(&out), 600),
+        }),
+        Err(e) => serde_json::json!({
+            "found": found && false,
+            "authed": false,
+            "program": gh,
+            "detail": e,
+        }),
+    }
+}
+
+#[tauri::command]
+async fn gh_login(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let paths = state.paths.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let gh = tool_path(&paths, "gh");
+        let out = run_output(
+            &gh,
+            &[
+                "auth".into(),
+                "login".into(),
+                "--hostname".into(),
+                "github.com".into(),
+                "--git-protocol".into(),
+                "https".into(),
+                "--web".into(),
+            ],
+            None,
+        )?;
+        let text = combined(&out);
+        if out.status.success() {
+            Ok(format!("{text}\nGitHub CLI is now authenticated."))
+        } else {
+            Err(format!(
+                "GitHub login did not complete:\n{}",
+                tail_text(&text, 1200)
+            ))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn load_settings_cmd(state: tauri::State<'_, AppState>) -> Settings {
+    load_settings(&state.paths)
+}
+
+#[tauri::command]
+fn save_settings_cmd(state: tauri::State<'_, AppState>, settings: Settings) -> Result<(), String> {
+    save_settings(&state.paths, &settings).map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_posts_cmd(state: tauri::State<'_, AppState>) -> Vec<PostMeta> {
+    list_posts(&state.paths)
+}
+
+#[derive(Serialize)]
+struct LoadedPost {
+    meta: PostMeta,
+    body: String,
+}
+
+#[tauri::command]
+fn load_post_cmd(state: tauri::State<'_, AppState>, slug: String) -> Result<LoadedPost, String> {
+    let meta = load_post_meta(&state.paths, &slug)
+        .ok_or_else(|| format!("Post '{slug}' not found in local data/."))?;
+    let body = load_post_body(&state.paths, &slug).unwrap_or_default();
+    Ok(LoadedPost { meta, body })
+}
+
+/// Stage an uploaded/pasted file's bytes under temp/<staging>/incoming/.
+#[tauri::command]
+fn stage_file(
+    state: tauri::State<'_, AppState>,
+    staging: String,
+    filename: String,
+    base64_data: String,
+) -> Result<String, String> {
+    let paths = &state.paths;
+    paths.ensure_dirs().map_err(|e| e.to_string())?;
+    let safe_name = {
+        let stem = safe_image_stem(&filename);
+        let ext = file_extension(&filename);
+        if ext.is_empty() {
+            stem
+        } else {
+            format!("{stem}.{ext}")
+        }
+    };
+    let dir = paths.temp_dir.join(slugify(&staging)).join("incoming");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let bytes = B64
+        .decode(base64_data.as_bytes())
+        .map_err(|e| format!("Could not decode uploaded file {filename}: {e}"))?;
+    let mut target = dir.join(&safe_name);
+    let mut n = 2;
+    while target.exists() {
+        let stem = target.file_stem().unwrap_or_default().to_string_lossy();
+        target = dir.join(format!("{stem}-{n}.{}", file_extension(&filename)));
+        n += 1;
+    }
+    std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
+    Ok(path_str(&target))
+}
+
+/// Read a local image as a data URL for in-app previews.
+#[tauri::command]
+fn read_image_data_url(state: tauri::State<'_, AppState>, path: String) -> Result<String, String> {
+    let p = PathBuf::from(&path);
+    let root = state.paths.root.clone();
+    let canon = p
+        .canonicalize()
+        .map_err(|e| format!("Cannot read {path}: {e}"))?;
+    let root_canon = root.canonicalize().unwrap_or(root.clone());
+    let settings = load_settings(&state.paths);
+    let site_repo = resolve_site_repo(&state.paths, &settings);
+    let site_canon = site_repo.canonicalize().unwrap_or(site_repo.clone());
+    if !canon.starts_with(&root_canon) && !canon.starts_with(&site_canon) {
+        return Err(
+            "Only files inside the Blogster folder or the site repo can be previewed.".into(),
+        );
+    }
+    let ext = file_extension(&path);
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    };
+    let bytes = std::fs::read(&canon).map_err(|e| e.to_string())?;
+    Ok(format!("data:{mime};base64,{}", B64.encode(bytes)))
+}
+
+fn resolve_site_repo(paths: &PortablePaths, settings: &Settings) -> PathBuf {
+    if settings.site_repo_dir.trim().is_empty() {
+        paths.site_repo_dir.clone()
+    } else {
+        let p = PathBuf::from(settings.site_repo_dir.trim());
+        if p.is_absolute() {
+            p
+        } else {
+            paths.root.join(p)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StagedFile {
+    path: String,
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)] // `name` kept for diagnostics / future use
+struct InlineFile {
+    token: String,
+    path: String,
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PublishPayload {
+    mode: String, // "create" | "update"
+    current_slug: Option<String>,
+    title: String,
+    description: String,
+    tags: Vec<String>,
+    link: String,
+    body: String,
+    hero_files: Vec<StagedFile>,
+    hero_alts: Vec<String>,
+    gallery_captions: Vec<Option<String>>,
+    inline_files: Vec<InlineFile>,
+}
+
+#[derive(Debug, Serialize)]
+struct PublishResult {
+    slug: String,
+    meta: PostMeta,
+    x_text: String,
+    committed: bool,
+    pushed: bool,
+    warnings: Vec<String>,
+}
+
+fn convert_to_webp(paths: &PortablePaths, input: &Path, output: &Path) -> Result<(), String> {
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let ffmpeg = tool_path(paths, "ffmpeg");
+    let args = webp_convert_args(
+        &path_str(input),
+        &path_str(output),
+        WEBP_MAX_WIDTH,
+        WEBP_QUALITY,
+    );
+    let out = run_output(&ffmpeg, &args, None)?;
+    if !out.status.success() || !output.exists() {
+        return Err(format!(
+            "Image conversion failed for {}:\n{}",
+            input.display(),
+            tail_text(&combined(&out), 900)
+        ));
+    }
+    Ok(())
+}
+
+fn git_commit_push(
+    paths: &PortablePaths,
+    repo: &Path,
+    message: &str,
+    warnings: &mut Vec<String>,
+) -> (bool, bool) {
+    let git = tool_path(paths, "git");
+    let run = |args: &[String]| run_output(&git, args, Some(repo));
+    match run(&git_add_args()) {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            warnings.push(format!("git add failed: {}", tail_text(&combined(&o), 400)));
+            return (false, false);
+        }
+        Err(e) => {
+            warnings.push(e);
+            return (false, false);
+        }
+    }
+    let dirty = match run(&git_status_porcelain_args()) {
+        Ok(o) => !combined(&o).trim().is_empty(),
+        Err(_) => true,
+    };
+    if !dirty {
+        warnings.push("Nothing new to commit in the site repo.".into());
+        return (false, false);
+    }
+    match run(&git_commit_args(message)) {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            warnings.push(format!(
+                "git commit failed: {}",
+                tail_text(&combined(&o), 400)
+            ));
+            return (false, false);
+        }
+        Err(e) => {
+            warnings.push(e);
+            return (false, false);
+        }
+    }
+    match run(&git_push_args()) {
+        Ok(o) if o.status.success() => (true, true),
+        Ok(o) => {
+            warnings.push(format!(
+                "Committed locally but push failed (check `gh auth status` / network): {}",
+                tail_text(&combined(&o), 500)
+            ));
+            (true, false)
+        }
+        Err(e) => {
+            warnings.push(e);
+            (true, false)
+        }
+    }
+}
+
+fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<PublishResult, String> {
+    let tags = normalize_tags(&payload.tags);
+    let draft = PostDraft {
+        title: payload.title.clone(),
+        description: payload.description.clone(),
+        tags: tags.clone(),
+        link: payload.link.clone(),
+        body: payload.body.clone(),
+    };
+    validate_draft(&draft).map_err(|e| e.to_string())?;
+
+    let settings = load_settings(paths);
+    let site_repo = resolve_site_repo(paths, &settings);
+    let content_dir = site_repo.join("src/content/announcements");
+    if !site_repo.is_dir() {
+        return Err(format!(
+            "Site repo not found at {}.\nClone your site into the Blogster folder (or set its path in Settings), then try again.",
+            site_repo.display()
+        ));
+    }
+    std::fs::create_dir_all(&content_dir).map_err(|e| e.to_string())?;
+
+    let is_update = payload.mode == "update";
+    let existing = payload
+        .current_slug
+        .as_deref()
+        .and_then(|s| load_post_meta(paths, s));
+    let slug = match (&payload.current_slug, &existing) {
+        (Some(cur), Some(_)) => cur.clone(),
+        _ => unique_slug(paths, &payload.title, payload.current_slug.as_deref()),
+    };
+
+    // 1) Originals -> temp/<slug>/ (hero images only, untouched format).
+    let temp_dir = paths.temp_post_dir(&slug);
+    std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
+    for (i, hf) in payload.hero_files.iter().enumerate() {
+        let src = PathBuf::from(&hf.path);
+        if !src.exists() {
+            return Err(format!("Staged hero image missing: {}", hf.path));
+        }
+        let ext = file_extension(&hf.name);
+        let dest = temp_dir.join(format!(
+            "hero-{}.{}",
+            i + 1,
+            if ext.is_empty() { "png" } else { &ext }
+        ));
+        std::fs::copy(&src, &dest).map_err(|e| format!("Could not stage hero image: {e}"))?;
+    }
+
+    // 2) WebP conversions into the site repo.
+    let img_dir = site_repo.join("public/img/announcements").join(&slug);
+    if img_dir.exists() {
+        let _ = std::fs::remove_dir_all(&img_dir);
+    }
+    std::fs::create_dir_all(&img_dir).map_err(|e| e.to_string())?;
+
+    let mut hero_webp: Vec<String> = Vec::new();
+    for (i, hf) in payload.hero_files.iter().enumerate() {
+        let out = img_dir.join(format!("hero-{}.webp", i + 1));
+        convert_to_webp(paths, Path::new(&hf.path), &out)?;
+        hero_webp.push(format!("/img/announcements/{slug}/hero-{}.webp", i + 1));
+    }
+
+    let mut body = payload.body.clone();
+    for (i, inf) in payload.inline_files.iter().enumerate() {
+        let out = img_dir.join(format!("inline-{}.webp", i + 1));
+        convert_to_webp(paths, Path::new(&inf.path), &out)?;
+        let site_path = format!("/img/announcements/{slug}/inline-{}.webp", i + 1);
+        body = body.replace(&format!("blogster-inline://{}", inf.token), &site_path);
+    }
+    if body.contains("blogster-inline://") {
+        return Err("An inline image is referenced in the text but was not attached. Remove the marker or insert the image again.".into());
+    }
+
+    // 3) Frontmatter + article file in the site repo.
+    let pub_date = existing
+        .as_ref()
+        .map(|m| m.pub_date.clone())
+        .unwrap_or_else(today_utc);
+    let gallery: Vec<(String, String, Option<String>)> = hero_webp
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, src)| {
+            (
+                src.clone(),
+                payload.hero_alts.get(i).cloned().unwrap_or_default(),
+                payload.gallery_captions.get(i).cloned().flatten(),
+            )
+        })
+        .collect();
+    let md = build_frontmatter_markdown(
+        &payload.title,
+        &payload.description,
+        &pub_date,
+        &tags,
+        hero_webp.first().map(|s| s.as_str()),
+        payload.hero_alts.first().map(|s| s.as_str()),
+        &gallery,
+        &body,
+    );
+    let site_file = content_dir.join(format!("{slug}.md"));
+    std::fs::write(&site_file, &md).map_err(|e| format!("Could not write post file: {e}"))?;
+
+    // 4) Local data/ copy + metadata.
+    let x_text = compose_x_text(&payload.description, &tags, &payload.link);
+    let meta = PostMeta {
+        slug: slug.clone(),
+        title: payload.title.trim().to_string(),
+        description: payload.description.trim().to_string(),
+        tags: tags.clone(),
+        link: payload.link.trim().to_string(),
+        pub_date: pub_date.clone(),
+        updated_date: if is_update { Some(today_utc()) } else { None },
+        hero_image: hero_webp.first().cloned(),
+        gallery: gallery
+            .iter()
+            .map(|(src, alt, cap)| GalleryImage {
+                src: src.clone(),
+                alt: alt.clone(),
+                caption: cap.clone(),
+            })
+            .collect(),
+        x_text: x_text.clone(),
+        video_status: if is_update {
+            existing
+                .as_ref()
+                .map(|m| m.video_status.clone())
+                .unwrap_or_else(|| "skipped".into())
+        } else {
+            "pending".into()
+        },
+        video_path: existing.as_ref().and_then(|m| m.video_path.clone()),
+        video_error: None,
+        video_description: existing.as_ref().and_then(|m| m.video_description.clone()),
+    };
+    save_post_local(paths, &meta, &body).map_err(|e| e.to_string())?;
+
+    let mut settings2 = settings.clone();
+    remember_tags(&mut settings2, &tags);
+    let _ = save_settings(paths, &settings2);
+
+    // 5) Commit + push (best effort; local publish already succeeded).
+    let mut warnings = Vec::new();
+    let (committed, pushed) = if site_repo.join(".git").exists() {
+        git_commit_push(
+            paths,
+            &site_repo,
+            &format!("Journal: {}", meta.title),
+            &mut warnings,
+        )
+    } else {
+        warnings.push(format!(
+            "No git repo found at {} — post file written but not committed.",
+            site_repo.display()
+        ));
+        (false, false)
+    };
+
+    Ok(PublishResult {
+        slug,
+        meta,
+        x_text,
+        committed,
+        pushed,
+        warnings,
+    })
+}
+
+#[tauri::command]
+async fn publish_post(
+    state: tauri::State<'_, AppState>,
+    payload: PublishPayload,
+) -> Result<PublishResult, String> {
+    let paths = state.paths.clone();
+    tauri::async_runtime::spawn_blocking(move || publish_impl(&paths, payload))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn delete_post_cmd(
+    state: tauri::State<'_, AppState>,
+    slug: String,
+) -> Result<serde_json::Value, String> {
+    let paths = &state.paths;
+    let settings = load_settings(paths);
+    let site_repo = resolve_site_repo(paths, &settings);
+    let mut warnings = Vec::new();
+
+    let md_file = site_repo
+        .join("src/content/announcements")
+        .join(format!("{slug}.md"));
+    if md_file.exists() {
+        std::fs::remove_file(&md_file).map_err(|e| e.to_string())?;
+    }
+    let img_dir = site_repo.join("public/img/announcements").join(&slug);
+    if img_dir.exists() {
+        std::fs::remove_dir_all(&img_dir).map_err(|e| e.to_string())?;
+    }
+    let removed_local = delete_post_local(paths, &slug);
+
+    let (committed, pushed) = if site_repo.join(".git").exists() {
+        git_commit_push(
+            paths,
+            &site_repo,
+            &format!("Journal: remove {slug}"),
+            &mut warnings,
+        )
+    } else {
+        (false, false)
+    };
+
+    // Note: temp/<slug>/ originals are intentionally kept (they are
+    // also the X/YouTube upload copies). Nothing is touched on X/YouTube.
+    Ok(serde_json::json!({
+        "slug": slug,
+        "removedLocal": removed_local,
+        "committed": committed,
+        "pushed": pushed,
+        "warnings": warnings,
+    }))
+}
+
+fn open_with_system(target: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", target])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(target).spawn();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
+#[tauri::command]
+fn open_url(_state: tauri::State<'_, AppState>, url: String) -> Result<(), String> {
+    open_with_system(&url);
+    Ok(())
+}
+
+#[tauri::command]
+fn open_folder(_state: tauri::State<'_, AppState>, path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Err(format!("Folder not found: {path}"));
+    }
+    open_with_system(&path_str(&p));
+    Ok(())
+}
+
+#[tauri::command]
+fn copy_text(_state: tauri::State<'_, AppState>, text: String) -> Result<(), String> {
+    use arboard::Clipboard;
+    let mut clip = Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
+    clip.set_text(text)
+        .map_err(|e| format!("Could not copy to clipboard: {e}"))
+}
+
+/// X handoff for a freshly published post: clipboard + compose tab +
+/// Explorer on temp/<slug>/ (originals ready to drag onto the post).
+#[tauri::command]
+fn prepare_x_handoff(
+    state: tauri::State<'_, AppState>,
+    slug: String,
+) -> Result<serde_json::Value, String> {
+    let meta = load_post_meta(&state.paths, &slug).ok_or("Post not found.")?;
+    use arboard::Clipboard;
+    let mut copied = true;
+    if let Ok(mut clip) = Clipboard::new() {
+        copied = clip.set_text(meta.x_text.clone()).is_ok();
+    }
+    open_with_system(&x_intent_url(&meta.x_text));
+    let folder = state.paths.temp_post_dir(&slug);
+    let _ = std::fs::create_dir_all(&folder);
+    open_with_system(&path_str(&folder));
+    Ok(serde_json::json!({ "copied": copied, "folder": path_str(&folder) }))
+}
+
+// ------------------------------------------------------------------- video
+
+fn probe_duration(paths: &PortablePaths, audio: &Path) -> Option<f64> {
+    let ffmpeg = tool_path(paths, "ffmpeg");
+    let out = run_output(&ffmpeg, &["-i".into(), path_str(audio)], None).ok()?;
+    parse_duration_seconds(&combined(&out))
+}
+
+fn run_tts(
+    paths: &PortablePaths,
+    settings: &Settings,
+    script_path: &Path,
+    audio_out: &Path,
+) -> Result<PathBuf, String> {
+    let script = std::fs::read_to_string(script_path).unwrap_or_default();
+    let provider = settings.tts_provider.to_lowercase();
+    let mut errors: Vec<String> = Vec::new();
+
+    let try_piper = |errors: &mut Vec<String>| -> Option<PathBuf> {
+        let piper_bin = if !settings.piper_path.trim().is_empty() {
+            PathBuf::from(settings.piper_path.trim())
+        } else {
+            paths
+                .tool_path("piper")
+                .unwrap_or_else(|| paths.bin_dir.join("piper").join("piper"))
+        };
+        if !piper_bin.is_file() {
+            errors.push("Piper TTS not found in bin/piper/ (see bin/README.md).".into());
+            return None;
+        }
+        let voice = if !settings.tts_voice.trim().is_empty() {
+            let v = PathBuf::from(settings.tts_voice.trim());
+            if v.is_absolute() {
+                v
+            } else {
+                paths.root.join(v)
+            }
+        } else {
+            // First .onnx under bin/piper/voices/.
+            let voices = paths.bin_dir.join("piper").join("voices");
+            std::fs::read_dir(&voices)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().map(|x| x == "onnx").unwrap_or(false))
+                .min()?
+        };
+        if !voice.is_file() {
+            errors.push(format!("Piper voice not found: {}", voice.display()));
+            return None;
+        }
+        let mut child = match Command::new(&piper_bin)
+            .args([
+                "--model",
+                &path_str(&voice),
+                "--output_file",
+                &path_str(audio_out),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                errors.push(format!("Piper failed to start: {e}"));
+                return None;
+            }
+        };
+        use std::io::Write;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(script.as_bytes());
+        }
+        match child.wait_with_output() {
+            Ok(o) if o.status.success() && audio_out.exists() => Some(audio_out.to_path_buf()),
+            Ok(o) => {
+                errors.push(format!("Piper failed: {}", tail_text(&combined(&o), 500)));
+                None
+            }
+            Err(e) => {
+                errors.push(format!("Piper error: {e}"));
+                None
+            }
+        }
+    };
+
+    let try_edge = |errors: &mut Vec<String>| -> Option<PathBuf> {
+        let python = if settings.python_path.trim().is_empty() {
+            "python".to_string()
+        } else {
+            settings.python_path.trim().to_string()
+        };
+        let out = run_output(
+            &python,
+            &[
+                "-m".into(),
+                "edge_tts".into(),
+                "--voice".into(),
+                settings.edge_voice.clone(),
+                "--file".into(),
+                path_str(script_path),
+                "--write-media".into(),
+                path_str(audio_out),
+            ],
+            None,
+        );
+        match out {
+            Ok(o) if o.status.success() && audio_out.exists() => Some(audio_out.to_path_buf()),
+            Ok(o) => {
+                errors.push(format!(
+                    "edge-tts failed (is it installed? `pip install edge-tts`): {}",
+                    tail_text(&combined(&o), 400)
+                ));
+                None
+            }
+            Err(e) => {
+                errors.push(format!("edge-tts could not run: {e}"));
+                None
+            }
+        }
+    };
+
+    let result = match provider.as_str() {
+        "piper" => try_piper(&mut errors),
+        "edge" => try_edge(&mut errors),
+        _ => try_piper(&mut errors).or_else(|| try_edge(&mut errors)),
+    };
+    result.ok_or_else(|| format!("No TTS voice could be generated:\n{}", errors.join("\n")))
+}
+
+fn generate_video_impl(paths: &PortablePaths, slug: &str) -> Result<(), String> {
+    let mut meta = load_post_meta(paths, slug).ok_or("Post not found.")?;
+    let settings = load_settings(paths);
+    let temp_dir = paths.temp_post_dir(slug);
+    std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
+
+    meta.video_status = "pending".into();
+    let _ = save_post_local(
+        paths,
+        &meta,
+        &load_post_body(paths, slug).unwrap_or_default(),
+    );
+
+    let run = || -> Result<PathBuf, String> {
+        // Script + TTS.
+        let script = script_for_video(&meta.description);
+        let script_path = temp_dir.join("script.txt");
+        std::fs::write(&script_path, &script).map_err(|e| e.to_string())?;
+        let audio_path = temp_dir.join("voice.wav");
+        let audio = run_tts(paths, &settings, &script_path, &audio_path)?;
+        let duration = probe_duration(paths, &audio)
+            .unwrap_or_else(|| script.split_whitespace().count() as f64 * 0.38);
+
+        // Timings + ASS karaoke subtitles.
+        let sentence_texts = split_sentences(&script);
+        let sentences = estimate_timings(&sentence_texts, duration);
+        let ass_path = temp_dir.join("subs.ass");
+        std::fs::write(&ass_path, build_ass(&sentences)).map_err(|e| e.to_string())?;
+
+        // Heroes: originals staged in temp/<slug>/hero-*.
+        let mut heroes: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&temp_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                let name = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                if name.starts_with("hero-") && p.is_file() {
+                    heroes.push(p);
+                }
+            }
+        }
+        heroes.sort();
+
+        // Mascot poses (one per sentence, cycling).
+        let mut poses: Vec<(String, f64, f64)> = Vec::new();
+        if settings.mascot_enabled {
+            let mascot_dir = paths.assets_dir.join("mascot");
+            let mut pngs: Vec<PathBuf> = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&mascot_dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.extension()
+                        .map(|x| x.eq_ignore_ascii_case("png"))
+                        .unwrap_or(false)
+                    {
+                        pngs.push(p);
+                    }
+                }
+            }
+            pngs.sort();
+            if !pngs.is_empty() {
+                for (i, s) in sentences.iter().enumerate() {
+                    poses.push((path_str(&pngs[i % pngs.len()]), s.start, s.end));
+                }
+            }
+        }
+
+        let output = temp_dir.join("short.mp4");
+        let params = VideoBuildParams {
+            hero_paths: heroes.iter().map(|p| path_str(p)).collect(),
+            audio_path: path_str(&audio),
+            ass_path: path_str(&ass_path),
+            mascot_poses: poses,
+            sentences,
+            total_duration: duration,
+            output_path: path_str(&output),
+        };
+        let ffmpeg = tool_path(paths, "ffmpeg");
+        let out = run_output(&ffmpeg, &build_ffmpeg_args(&params), None)?;
+        if !out.status.success() || !output.exists() {
+            return Err(format!(
+                "ffmpeg render failed:\n{}",
+                tail_text(&combined(&out), 1200)
+            ));
+        }
+        Ok(output)
+    };
+
+    match run() {
+        Ok(output) => {
+            meta.video_status = "done".into();
+            meta.video_path = Some(path_str(&output));
+            meta.video_error = None;
+            let blog_url = format!(
+                "{}/announcements/{}/",
+                settings.site_url.trim_end_matches('/'),
+                slug
+            );
+            meta.video_description = Some(format!("{}\n\n{}", meta.x_text, blog_url));
+            save_post_local(
+                paths,
+                &meta,
+                &load_post_body(paths, slug).unwrap_or_default(),
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            meta.video_status = "failed".into();
+            meta.video_error = Some(tail_text(&e, 1500));
+            let _ = save_post_local(
+                paths,
+                &meta,
+                &load_post_body(paths, slug).unwrap_or_default(),
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Starts Short generation on a background thread; poll
+/// `list_posts_cmd` for `video_status` changes.
+#[tauri::command]
+fn generate_video_start(state: tauri::State<'_, AppState>, slug: String) -> Result<(), String> {
+    let paths = state.paths.clone();
+    if let Some(existing) = load_post_meta(&paths, &slug) {
+        if existing.video_status == "pending" {
+            return Err("A video is already being generated for this post.".into());
+        }
+    }
+    std::thread::spawn(move || {
+        let _ = generate_video_impl(&paths, &slug);
+    });
+    Ok(())
+}
+
+fn main() {
+    let exe = std::env::current_exe().expect("current exe path");
+    let paths = PortablePaths::from_exe(&exe);
+    let _ = paths.ensure_dirs();
+
+    // Keep WebView2's user-data folder portable (beside the exe).
+    let webview_dir = paths.data_dir.join("webview2");
+    let _ = std::fs::create_dir_all(&webview_dir);
+    std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_dir);
+    let webview_arg = format!("--user-data-dir=\"{}\"", webview_dir.display());
+    let paths_for_setup = paths.clone();
+
+    tauri::Builder::default()
+        .manage(AppState { paths })
+        .setup(move |app| {
+            // (window creation below)
+            let window = tauri::WebviewWindowBuilder::new(
+                app.handle(),
+                "main",
+                tauri::WebviewUrl::default(),
+            )
+            .title("Blogster")
+            .inner_size(1280.0, 800.0)
+            .min_inner_size(1000.0, 640.0)
+            .additional_browser_args(webview_arg.as_str())
+            .build()?;
+            let _ = window;
+            let _ = &paths_for_setup;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            bootstrap,
+            gh_login,
+            load_settings_cmd,
+            save_settings_cmd,
+            list_posts_cmd,
+            load_post_cmd,
+            stage_file,
+            read_image_data_url,
+            publish_post,
+            delete_post_cmd,
+            open_url,
+            open_folder,
+            copy_text,
+            prepare_x_handoff,
+            generate_video_start,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Blogster");
+}

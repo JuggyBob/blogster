@@ -1,0 +1,21 @@
+[package]
+name = "blogster"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Blogster — portable Tauri shell for the JuggyBob Journal"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+arboard = "3"
+base64 = "0.22"
+blogster-core = { path = "../crates/core" }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[[bin]]
+name = "blogster"
+path = "src/main.rs"

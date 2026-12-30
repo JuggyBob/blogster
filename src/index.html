@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Blogster</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- ======================= Sidebar ======================= -->
+    <aside id="sidebar">
+      <div class="sidebar__brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 48 48" width="30" height="30"><circle cx="24" cy="24" r="22" fill="#101014" stroke="var(--line-strong)"/><path d="M30.5 12.5l5 5L21 32l-6.5 1.8L16.3 27z" fill="#f2f1ee"/></svg>
+        </span>
+        <span class="sidebar__title font-display">Blogster</span>
+        <button id="btn-collapse" class="icon-btn" title="Collapse sidebar" aria-label="Collapse sidebar">‹</button>
+      </div>
+
+      <div class="sidebar__controls">
+        <input id="sidebar-search" type="search" placeholder="Search posts…" aria-label="Search posts" />
+        <div class="sidebar__row">
+          <select id="sort-select" aria-label="Sort posts by date">
+            <option value="new">Newest first</option>
+            <option value="old">Oldest first</option>
+          </select>
+          <select id="tag-select" aria-label="Filter by tag">
+            <option value="">All tags</option>
+          </select>
+        </div>
+      </div>
+
+      <nav id="post-list" class="post-list" aria-label="Blog posts"></nav>
+
+      <button id="btn-settings" class="settings-btn" title="Settings">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>Settings</span>
+      </button>
+    </aside>
+
+    <button id="btn-expand" class="expand-btn" title="Expand sidebar" aria-label="Expand sidebar" hidden>›</button>
+
+    <!-- ======================= Main ======================= -->
+    <main id="main">
+      <div id="gh-banner" class="gh-banner" hidden>
+        <span>
+          GitHub CLI is not signed in yet. Blogster uses the bundled portable
+          <code>gh</code> in <code>bin/</code> to commit &amp; push posts.
+        </span>
+        <button id="btn-gh-login" class="btn btn--accent">Sign in to GitHub</button>
+        <span id="gh-login-status" class="gh-banner__status"></span>
+      </div>
+
+      <!-- Home -->
+      <section id="screen-home" class="screen active">
+        <h1 id="greeting" class="greeting font-display">Hello, Ivan,<br />it's 00:00:00</h1>
+        <svg id="clock" viewBox="0 0 200 200" class="clock" aria-hidden="true"></svg>
+        <button id="btn-to-editor" class="btn btn--accent btn--big">Post blog</button>
+      </section>
+
+      <!-- Editor -->
+      <section id="screen-editor" class="screen">
+        <div class="screen-head">
+          <button class="btn btn--ghost back-btn" data-back>← Back</button>
+          <h2 id="editor-heading" class="font-display">New post</h2>
+        </div>
+
+        <label class="field">
+          <span>Main Title</span>
+          <input id="f-title" type="text" placeholder="Your post title" autocomplete="off" />
+        </label>
+
+        <div class="field">
+          <span>Hero Images <small>(first becomes the cover; drag order = gallery order)</small></span>
+          <div id="hero-dropzone" class="dropzone">
+            <input id="hero-input" type="file" accept="image/*" multiple hidden />
+            <button type="button" id="btn-pick-hero" class="btn btn--ghost">Choose images…</button>
+            <span class="dropzone__hint">or drop images here — originals stay in <code>temp/&lt;slug&gt;/</code> for X &amp; YouTube</span>
+          </div>
+          <div id="hero-list" class="hero-list"></div>
+        </div>
+
+        <div class="field">
+          <span>Tags <small>(become hashtags on X)</small></span>
+          <input id="f-tags-input" type="text" placeholder="Type a tag and press Enter" autocomplete="off" />
+          <div id="tags-chips" class="chips"></div>
+          <div class="recent-tags">
+            <span class="hud-label">Recent:</span>
+            <span id="recent-tags" class="chips"></span>
+          </div>
+        </div>
+
+        <label class="field">
+          <span>Quick Description <small>(journal card + X post text)</small></span>
+          <textarea id="f-description" rows="3" placeholder="One or two sentences that also become the X post…"></textarea>
+          <span id="desc-counter" class="counter">0 / 280</span>
+          <span id="desc-warning" class="warning" hidden></span>
+        </label>
+
+        <label class="field">
+          <span>Optional Link <small>(only for X + video description — never shown in the article)</small></span>
+          <input id="f-link" type="url" placeholder="https://…" autocomplete="off" />
+        </label>
+
+        <div class="field editor-field">
+          <span>Article Body (Markdown)</span>
+          <div class="toolbar" id="md-toolbar">
+            <button type="button" data-md="bold" title="Bold"><b>B</b></button>
+            <button type="button" data-md="italic" title="Italic"><i>I</i></button>
+            <button type="button" data-md="link" title="Hyperlink">🔗</button>
+            <button type="button" data-md="h2" title="Heading">H2</button>
+            <button type="button" data-md="ul" title="Bullet list">• List</button>
+            <button type="button" data-md="ol" title="Numbered list">1. List</button>
+            <button type="button" data-md="code" title="Code block">&lt;/&gt;</button>
+            <button type="button" data-md="inlinecode" title="Inline code">`code`</button>
+            <button type="button" data-md="quote" title="Quote">❝</button>
+            <button type="button" data-md="hr" title="Divider">—</button>
+            <button type="button" data-md="image" title="Insert image">🖼 Image</button>
+          </div>
+          <div class="editor-wrap">
+            <textarea id="f-body" rows="18" placeholder="Write the article…"></textarea>
+            <div id="float-toolbar" class="float-toolbar" hidden>
+              <button type="button" data-md="bold"><b>B</b></button>
+              <button type="button" data-md="italic"><i>I</i></button>
+              <button type="button" data-md="link">🔗</button>
+              <button type="button" data-md="inlinecode">`&nbsp;`</button>
+            </div>
+          </div>
+          <input id="inline-input" type="file" accept="image/*" hidden />
+        </div>
+
+        <button id="btn-publish" class="btn btn--accent btn--big">Post Blog</button>
+        <span id="publish-status" class="publish-status"></span>
+      </section>
+
+      <!-- Preview -->
+      <section id="screen-preview" class="screen">
+        <div class="screen-head">
+          <button class="btn btn--ghost back-btn" data-back>← Back</button>
+          <span class="preview-actions">
+            <button id="btn-delete" class="icon-btn icon-btn--danger" title="Delete post (site + local data only)" aria-label="Delete post">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+            </button>
+            <button id="btn-edit-post" class="icon-btn" title="Edit post" aria-label="Edit post">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+            </button>
+          </span>
+        </div>
+        <article class="post-preview">
+          <h1 id="preview-title" class="font-display"></h1>
+          <p id="preview-meta" class="hud-label"></p>
+          <div id="preview-gallery" class="preview-gallery"></div>
+          <div id="preview-body" class="post-prose"></div>
+          <p id="preview-video" class="video-status"></p>
+        </article>
+      </section>
+    </main>
+
+    <!-- Settings panel -->
+    <aside id="settings-panel" class="settings-panel" hidden>
+      <div class="settings-panel__head">
+        <h3 class="font-display">Settings</h3>
+        <button id="btn-close-settings" class="icon-btn" aria-label="Close settings">✕</button>
+      </div>
+
+      <label class="field">
+        <span>Theme</span>
+        <select id="set-theme">
+          <option value="dark">Dark</option>
+          <option value="light">Light</option>
+          <option value="system">Follow System</option>
+        </select>
+      </label>
+
+      <div class="field">
+        <span>Accent color</span>
+        <div class="accent-row" id="accent-presets"></div>
+        <label class="accent-custom">Custom <input id="set-accent-custom" type="color" /></label>
+      </div>
+
+      <label class="field">
+        <span>Font</span>
+        <select id="set-font"></select>
+      </label>
+
+      <label class="field checkbox">
+        <input id="set-mascot" type="checkbox" />
+        <span>Mascot overlay in Shorts videos</span>
+      </label>
+
+      <div class="settings-group">
+        <h4>Paths &amp; tools (portable)</h4>
+        <label class="field"><span>Site repo path</span><input id="set-site-repo" type="text" placeholder="(default: site-repo/ beside Blogster)" /></label>
+        <label class="field"><span>TTS provider</span>
+          <select id="set-tts-provider">
+            <option value="auto">Auto (Piper → Edge)</option>
+            <option value="piper">Piper (offline)</option>
+            <option value="edge">Edge neural (Python)</option>
+          </select>
+        </label>
+        <label class="field"><span>Piper voice (.onnx)</span><input id="set-tts-voice" type="text" placeholder="bin/piper/voices/voice.onnx" /></label>
+        <label class="field"><span>Edge voice</span><input id="set-edge-voice" type="text" placeholder="en-US-ChristopherNeural" /></label>
+        <label class="field"><span>Python executable</span><input id="set-python" type="text" placeholder="python" /></label>
+      </div>
+
+      <button id="btn-save-settings" class="btn btn--accent">Save settings</button>
+      <p class="settings-note">Everything lives beside Blogster.exe — settings, posts, tools, temp files. Nothing is written to %LOCALAPPDATA%.</p>
+    </aside>
+  </div>
+
+  <!-- Delete confirmation modal -->
+  <div id="confirm-modal" class="modal-backdrop" hidden>
+    <div class="modal">
+      <h3 class="font-display">Delete this post?</h3>
+      <p id="confirm-text">It will be removed from the website repo and from local <code>data/</code>. Nothing is deleted on X or YouTube.</p>
+      <div class="modal__actions">
+        <button id="btn-confirm-cancel" class="btn btn--ghost">Cancel</button>
+        <button id="btn-confirm-delete" class="btn btn--danger">Delete post</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="./main.js"></script>
+</body>
+</html>
