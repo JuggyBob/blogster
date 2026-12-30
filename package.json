@@ -1,0 +1,12 @@
+{
+  "name": "blogster",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Blogster — portable Tauri announcements publisher for the JuggyBob Journal",
+  "scripts": {
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
+  }
+}

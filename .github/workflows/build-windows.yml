@@ -1,0 +1,57 @@
+name: Build Windows portable
+
+# Manual trigger only: go to the Actions tab -> "Build Windows portable"
+# -> Run workflow. Downloads appear under the run's Artifacts.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            src-tauri -> target
+
+      - name: Install frontend/Tauri CLI dependencies
+        run: npm ci
+
+      - name: Build Blogster.exe (no installer bundle — portable)
+        run: npm run tauri build -- --no-bundle
+
+      - name: Assemble portable folder
+        shell: pwsh
+        run: |
+          $out = "portable"
+          New-Item -ItemType Directory -Force "$out/bin" | Out-Null
+          New-Item -ItemType Directory -Force "$out/assets/mascot" | Out-Null
+          New-Item -ItemType Directory -Force "$out/settings" | Out-Null
+          New-Item -ItemType Directory -Force "$out/data" | Out-Null
+          New-Item -ItemType Directory -Force "$out/temp" | Out-Null
+          Copy-Item "src-tauri/target/release/blogster.exe" "$out/Blogster.exe"
+          Copy-Item "bin/README.md" "$out/bin/README.md" -ErrorAction SilentlyContinue
+          Copy-Item "assets/mascot/README.md" "$out/assets/mascot/README.md" -ErrorAction SilentlyContinue
+          Get-ChildItem -Recurse $out | Select-Object FullName
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Blogster-Windows-portable
+          path: portable/
+          if-no-files-found: error

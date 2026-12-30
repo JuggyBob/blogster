@@ -588,9 +588,14 @@ fn delete_post_cmd(
 fn open_with_system(target: &str) {
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", target])
-            .spawn();
+        // Folders go to Explorer directly; URLs go through `start`.
+        if std::path::Path::new(target).is_dir() {
+            let _ = Command::new("explorer.exe").arg(target).spawn();
+        } else {
+            let _ = Command::new("cmd")
+                .args(["/C", "start", "", target])
+                .spawn();
+        }
     }
     #[cfg(target_os = "macos")]
     {

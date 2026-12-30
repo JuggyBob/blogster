@@ -1,94 +1,82 @@
 # Blogster
 
-Fully portable Rust + Tauri desktop app for writing, publishing and
-promoting posts on the JuggyBob Journal (Astro site on GitHub Pages).
+A fully portable Rust + Tauri desktop app for writing, publishing and
+promoting posts on a static GitHub Pages journal site.
 
-**Portability contract:** everything lives beside `Blogster.exe` —
-`settings/`, `data/`, `temp/`, `assets/mascot/`, `bin/`, and the site
-repo clone (`site-repo/`). Nothing is read from or written to
-`%LOCALAPPDATA%`, `%APPDATA%`, or the registry. Copy the folder to /
-run it from any Windows PC (WebView2 runtime is built into Windows 11;
-older systems may need the WebView2 runtime installed once).
+Everything the app needs lives **beside the exe** — settings, post
+archive, staging files and bundled tools. Nothing is written to
+`%LOCALAPPDATA%`, the registry, or any OS keyring, so you can carry
+the folder to any Windows PC and post from anywhere.
 
-> Proprietary, local project. Not published on GitHub.
+## Features
 
-## The app
+- **Editor** — title, hero/gallery images, tags with recent-tag chips,
+  Quick Description with a live 280-character X counter (description +
+  hashtags + link), optional link, Markdown toolbar + floating
+  selection toolbar, paste/drop images inline
+- **Publishing** — images auto-convert to compressed WebP (max 1600px)
+  into the site repo, originals stay in `temp/<slug>/`, frontmatter
+  post written and pushed via the bundled GitHub CLI
+- **X handoff** — new posts copy the exact post text to the clipboard
+  and open X compose prefilled, with the originals folder opened in
+  Explorer for drag-and-drop (no posting bot, no API cost)
+- **Shorts generation** — background render of a 1080×1920 video:
+  description as TTS script, karaoke subtitles (white → yellow active
+  word with pop, thick black outline), blurred hero background with
+  center-expand reveal cycling the hero images, optional mascot
+  overlay swapping per sentence
+- **Journal management** — sidebar search/sort/tag filter, site-style
+  preview, edit (skips X/video), delete (site repo + local data only)
 
-- **Home:** live greeting + analog clock with Roman numerals, Post blog button.
-- **Sidebar:** search (title/content), date sort, tag filter, post list,
-  collapsible, settings gear pinned at the bottom.
-- **Preview:** site-style article preview, gallery, trash (confirmation
-  modal; deletes site repo + `data/` only — never X/YouTube) and pen
-  (edit; updates skip X handoff + video).
-- **Settings:** theme (Light/Dark/Follow System), accent presets +
-  custom picker, font selector (Poppins default + 20 stacks), mascot
-  toggle, plus portable paths/tool settings.
-- **Editor:** title, multi-image hero picker (first = cover, each with
-  alt/caption), tags with recent-tag chips, Quick Description with a
-  live X counter, optional link, Markdown toolbar + floating selection
-  toolbar, paste/drop images inline.
-- **Publishing:** images → compressed WebP (max 1600px) into the site
-  repo; originals kept in `temp/<slug>/`; frontmatter Markdown written
-  into the site repo; commit + push via bundled `gh`/git. Site-side
-  schema enforces Quick Description + hashtags ≤ 280 chars.
-- **X handoff (new posts):** copies the exact post text
-  (description / hashtags / link) to the clipboard, opens the X
-  compose intent in your browser, and opens `temp/<slug>/` in Explorer
-  so originals can be dragged onto the post. No bot, no API cost.
-- **Shorts (new posts, background):** description as the spoken script
-  (+ mandatory closing sentence), TTS with word timings (Piper offline
-  or Edge neural), karaoke ASS subtitles (white → yellow active word
-  with pop scale, thick black outline), blurred-drifting hero
-  background with center-expand reveal cycling the hero images, mascot
-  poses swapping per sentence. Output: `temp/<slug>/short.mp4`
-  (1080×1920). The video description (X text + article URL) is saved
-  on the post record.
+## Get the Windows build (no local install needed)
 
-## Build (Windows)
+Builds run on GitHub Actions (`windows-latest`), manual trigger only:
 
-Prerequisites: Rust (https://rustup.rs), then the Tauri CLI:
+1. Open this repo's **Actions** tab
+2. Pick **Build Windows portable** → **Run workflow**
+3. When it finishes, download the **`Blogster-Windows-portable`**
+   artifact from the run summary and unzip it
+
+Or build locally (Windows): install Rust, then
 
 ```powershell
 cargo install tauri-cli --locked
-./build-portable.ps1
+npm ci
+npm run tauri build -- --no-bundle
 ```
 
-This produces `portable/Blogster.exe` plus the portable folder
-skeleton. Then:
+## First run setup
 
-1. Copy tools into `portable/bin/` — see `bin/README.md`
-   (`gh.exe`, git, `ffmpeg.exe`, optional Piper + voice).
-2. Clone the site: `gh repo clone JuggyBob/juggybob.github.io site-repo`
-   inside the portable folder (or set "Site repo path" in Settings).
-3. Run `Blogster.exe`. On first launch it checks `gh auth status`;
-   if needed, use the in-app **Sign in to GitHub** button
-   (device-code flow in your browser).
-4. Add mascot poses (transparent PNGs) to `assets/mascot/`.
-
-## Layout
+The portable folder looks like this — create/copy what's missing:
 
 ```
 Blogster.exe
-bin/            gh, git, ffmpeg, piper (portable tools)
-settings/       config.json (theme/accent/font/tags/tools)
-data/           <slug>.json + <slug>.md for every post (offline archive)
-temp/<slug>/    original hero images, script, subs, short.mp4
-assets/mascot/  transparent PNG poses
-site-repo/      local clone of juggybob.github.io (default path)
+bin/            gh.exe, git, ffmpeg.exe, piper/  (see bin/README.md)
+settings/       config.json (created on first launch)
+data/           local post archive (created/used by the app)
+temp/<slug>/    originals + generated short.mp4
+assets/mascot/  transparent PNG poses for videos
+site-repo/      clone of your site repo (or set its path in Settings)
 ```
+
+1. Drop `gh.exe` (and optionally git/ffmpeg/Piper) into `bin/`
+2. Clone your site into `site-repo/`:
+   `gh repo clone <you>/<your-site-repo> site-repo`
+3. Run `Blogster.exe` and use the in-app **Sign in to GitHub** button
+   (`gh auth login`, browser device flow)
+4. (Optional) add mascot poses to `assets/mascot/`
+
+Requires the WebView2 runtime (built into Windows 11).
 
 ## Development
 
-- `crates/core` — all logic (validation, store, publish pipeline,
-  video planning). Platform-independent, unit-tested:
+- `crates/core/` — all logic (validation, store, publish pipeline,
+  video planning), platform-independent and unit-tested:
   `cargo test -p blogster-core`
-- `src-tauri/` — thin Tauri shell (commands only).
-- `src/` — vanilla HTML/CSS/JS frontend (no bundler, no npm deps).
-  Open `src/index.html` logic in the Tauri webview; the Rust side is
-  called via `window.__TAURI__.core.invoke(...)`.
+- `src-tauri/` — thin Tauri shell (commands only)
+- `src/` — vanilla HTML/CSS/JS frontend (no bundler)
+- `.github/workflows/build-windows.yml` — Windows portable build
 
-The sandbox this was authored in is Linux: the core is fully tested
-there (`cargo test`, `cargo check -p blogster` with GTK/WebKit dev
-libs), but the final Windows `.exe` build happens on your PC via
-`build-portable.ps1`. If the first Windows build surfaces an error,
-send the log — the shell code is small and the fix will be too.
+## License
+
+MIT

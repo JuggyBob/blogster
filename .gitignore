@@ -1,18 +1,33 @@
+# Build output
 target/
 src-tauri/target/
+src-tauri/gen/
 portable/
-node_modules/
 dist/
+node_modules/
 
-# Portable runtime state (lives beside the exe, never committed)
-settings/config.json
+# Portable runtime state — lives beside the exe, never committed
+settings/*
+!settings/.gitkeep
 data/*
 !data/.gitkeep
 temp/*
 !temp/.gitkeep
-site-repo/
 
-# Bundled tools (place your own copies in bin/)
-bin/*.exe
-bin/**/*.exe
-bin/piper/voices/*.onnx
+# Local website-repo clone + bundled tools (place your own copies)
+site-repo/
+bin/*
+!bin/README.md
+
+# Secrets / local tokens
+.env
+.env.*
+*.pem
+*.key
+*token*.txt
+gh-token*
+
+# Logs & OS noise
+*.log
+.DS_Store
+Thumbs.db
