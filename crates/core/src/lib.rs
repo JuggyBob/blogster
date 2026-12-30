@@ -78,6 +78,11 @@ impl PortablePaths {
             self.bin_dir.join(name),
             self.bin_dir.join(name).join(format!("{name}.exe")),
             self.bin_dir.join(name).join(name),
+            // Piper zip layout: bin/piper/piper/piper.exe
+            self.bin_dir
+                .join(name)
+                .join(name)
+                .join(format!("{name}.exe")),
             // PortableGit / MinGit layout: bin/git/cmd/git.exe
             self.bin_dir
                 .join(name)

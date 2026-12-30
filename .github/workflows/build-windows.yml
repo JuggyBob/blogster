@@ -132,6 +132,12 @@ jobs:
           Invoke-WebRequest $piperUrl -OutFile piper.zip
           New-Item -ItemType Directory -Force "portable/bin/piper/voices" | Out-Null
           Expand-Archive piper.zip -DestinationPath "portable/bin/piper" -Force
+          $piperExe = Get-ChildItem -Recurse "portable/bin/piper" -Filter "piper.exe" | Select-Object -First 1
+          if ($piperExe) {
+            $piperDest = Join-Path (Resolve-Path "portable/bin/piper").Path "piper.exe"
+            if ($piperExe.FullName -ne $piperDest) { Copy-Item $piperExe.FullName $piperDest -Force }
+            Write-Host "piper.exe placed at bin/piper/piper.exe"
+          }
           $voicesBase = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium"
           Invoke-WebRequest "$voicesBase/en_US-lessac-medium.onnx" -OutFile "portable/bin/piper/voices/en_US-lessac-medium.onnx"
           Invoke-WebRequest "$voicesBase/en_US-lessac-medium.onnx.json" -OutFile "portable/bin/piper/voices/en_US-lessac-medium.onnx.json"
