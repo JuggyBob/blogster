@@ -40,6 +40,7 @@ let heroes = []; // {path,name,alt,caption,previewUrl}
 let inlineFiles = new Map(); // token -> {path,name}
 let editorTags = [];
 let videoPollTimer = 0;
+let uploadAfterRenderSlug = null;
 
 function toast(msg, isError = false) {
   const t = $('#toast');
@@ -687,7 +688,8 @@ async function loadIntoEditor(meta, body) {
 }
 
 let publishing = false;
-async function doPublish() {
+async function doPublish(opts = {}) {
+  const { x: doX = true, video: doVideo = true, upload: doUpload = false } = opts;
   if (publishing) return;
   const payload = {
     mode: editingSlug ? 'update' : 'create',
@@ -715,18 +717,30 @@ async function doPublish() {
     toast(msg, res.warnings && res.warnings.length > 0);
     await refreshPosts();
     if (payload.mode === 'create') {
-      try {
-        await invoke('prepare_x_handoff', { slug });
-        toast('X compose is open with your text copied — the hero folder just opened too: Ctrl+A there, drag the images onto the X post, paste the text (Ctrl+V) and hit Post.', false);
-      } catch (e) {
-        toast(`Published, but the X handoff failed: ${e}`, true);
+      if (doX) {
+        try {
+          await invoke('prepare_x_handoff', { slug });
+          toast('X compose is open with your text copied — the hero folder just opened too: Ctrl+A there, drag the images onto the X post, paste the text (Ctrl+V) and hit Post.', false);
+        } catch (e) {
+          toast(`Published, but the X handoff failed: ${e}`, true);
+        }
       }
-      try {
-        await invoke('generate_video_start', { slug });
-        toast('🎬 Short is generating in the background — watch the sidebar badge.', false);
-        startVideoPoll(slug);
-      } catch (e) {
-        toast(`Video generation could not start: ${e}`, true);
+      if (doVideo) {
+        try {
+          await invoke('generate_video_start', { slug });
+          uploadAfterRenderSlug = doUpload ? slug : null;
+          toast(
+            doUpload
+              ? '🎬 Short is generating — it will upload to YouTube automatically when ready.'
+              : '🎬 Short is generating in the background — watch the sidebar badge.',
+            false
+          );
+          startVideoPoll(slug);
+        } catch (e) {
+          toast(`Video generation could not start: ${e}`, true);
+        }
+      } else if (doUpload) {
+        toast('Video generation was skipped, so the YouTube upload was skipped too.');
       }
     }
     editingSlug = null;
@@ -753,6 +767,19 @@ function startVideoPoll(slug) {
       const me = fresh.find((p) => p.slug === slug);
       if (me && currentSlug === slug && $('#screen-preview').classList.contains('active')) {
         openPreview(slug);
+      }
+      if (me && me.video_status === 'done' && uploadAfterRenderSlug === slug) {
+        // Render finished and the user asked for auto-upload: kick it off
+        // and keep polling for the upload to finish.
+        uploadAfterRenderSlug = null;
+        try {
+          await invoke('youtube_upload_start', { slug });
+          toast('🎬 Short rendered — uploading to YouTube…');
+        } catch (e) {
+          clearInterval(videoPollTimer);
+          toast(`🎬 Upload could not start: ${e}`, true);
+        }
+        return;
       }
       if (!me || me.video_status === 'done' || me.video_status === 'uploaded') {
         clearInterval(videoPollTimer);
@@ -859,7 +886,32 @@ async function init() {
   $('#sort-select').addEventListener('change', renderPostList);
   $('#tag-select').addEventListener('change', renderPostList);
 
-  $('#btn-publish').addEventListener('click', doPublish);
+  // Post Blog: updates publish directly; new posts first ask which
+  // extras (X handoff / Short generation / YouTube upload) to run.
+  $('#btn-publish').addEventListener('click', () => {
+    if (publishing) return;
+    if (editingSlug) {
+      doPublish({ x: false, video: false, upload: false });
+    } else {
+      $('#publish-modal').hidden = false;
+    }
+  });
+  $('#opt-video').addEventListener('change', (e) => {
+    const up = $('#opt-upload');
+    up.disabled = !e.target.checked;
+    if (!e.target.checked) up.checked = false;
+  });
+  $('#btn-publish-cancel').addEventListener('click', () => {
+    $('#publish-modal').hidden = true;
+  });
+  $('#btn-confirm-publish').addEventListener('click', () => {
+    $('#publish-modal').hidden = true;
+    doPublish({
+      x: $('#opt-x').checked,
+      video: $('#opt-video').checked,
+      upload: $('#opt-upload').checked && $('#opt-video').checked,
+    });
+  });
   $('#f-description').addEventListener('input', updateCounter);
   $('#f-link').addEventListener('input', updateCounter);
   $('#f-tags-input').addEventListener('keydown', (ev) => {

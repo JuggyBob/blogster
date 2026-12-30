@@ -239,6 +239,30 @@
     </div>
   </div>
 
+  <!-- Publish options modal (new posts) -->
+  <div id="publish-modal" class="modal-backdrop" hidden>
+    <div class="modal publish-modal">
+      <h3 class="font-display">Post to the Journal?</h3>
+      <p>Your post will be published to juggybob.github.io. Pick the extras:</p>
+      <label class="publish-opt">
+        <input id="opt-x" type="checkbox" checked />
+        <span><b>Prepare X post</b><small>Copies the post text, opens X compose, and opens the hero-images folder for drag-and-drop.</small></span>
+      </label>
+      <label class="publish-opt">
+        <input id="opt-video" type="checkbox" checked />
+        <span><b>Generate YouTube Short</b><small>Renders the vertical video with TTS + karaoke subtitles in the background.</small></span>
+      </label>
+      <label class="publish-opt">
+        <input id="opt-upload" type="checkbox" />
+        <span><b>Upload the Short to YouTube when ready</b><small>Public upload via your connected @juggycode channel (Settings → Connect YouTube).</small></span>
+      </label>
+      <div class="modal__actions">
+        <button id="btn-publish-cancel" class="btn btn--ghost">Cancel</button>
+        <button id="btn-confirm-publish" class="btn btn--accent">Post Blog</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast" hidden></div>
 
   <script src="./main.js"></script>
