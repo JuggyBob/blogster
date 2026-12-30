@@ -84,6 +84,8 @@ pub struct PostMeta {
     pub updated_date: Option<String>,
     /// Site-relative WebP paths (hero first), e.g. /img/announcements/<slug>/hero-1.webp
     pub hero_image: Option<String>,
+    #[serde(default)]
+    pub hero_alt: Option<String>,
     pub gallery: Vec<GalleryImage>,
     /// The exact X post text that was prepared at publish time.
     pub x_text: String,
@@ -102,8 +104,18 @@ pub struct PostMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GalleryImage {
+    /// Local WebP path for image entries; empty for video entries.
+    #[serde(default)]
     pub src: String,
+    /// YouTube video ID for video entries (None for images).
+    #[serde(default)]
+    pub youtube_id: Option<String>,
+    /// Display title for video entries.
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
     pub alt: String,
+    #[serde(default)]
     pub caption: Option<String>,
 }
 
@@ -251,6 +263,7 @@ mod tests {
             pub_date: date.into(),
             updated_date: None,
             hero_image: None,
+            hero_alt: None,
             gallery: Vec::new(),
             x_text: "desc".into(),
             video_status: "none".into(),

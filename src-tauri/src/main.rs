@@ -11,6 +11,7 @@ use blogster_core::validate::*;
 use blogster_core::video::*;
 use blogster_core::PortablePaths;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -263,6 +264,7 @@ fn resolve_site_repo(paths: &PortablePaths, settings: &Settings) -> PathBuf {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)] // kept for diagnostics / future use
 struct StagedFile {
     path: String,
     name: String,
@@ -276,6 +278,30 @@ struct InlineFile {
     name: String,
 }
 
+/// One ordered hero-gallery item from the editor: a staged local
+/// image (`kind == "image"`, path/name set) or a YouTube video
+/// (`kind == "youtube"`, video_id/url/title set — nothing is copied
+/// or converted for videos, and they never reach the X handoff or
+/// the Shorts renderer, which use hero images only).
+#[derive(Debug, Deserialize)]
+struct HeroMedia {
+    kind: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    video_id: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    alt: Option<String>,
+    #[serde(default)]
+    caption: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct PublishPayload {
     mode: String, // "create" | "update"
@@ -285,9 +311,12 @@ struct PublishPayload {
     tags: Vec<String>,
     link: String,
     body: String,
-    hero_files: Vec<StagedFile>,
-    hero_alts: Vec<String>,
-    gallery_captions: Vec<Option<String>>,
+    #[serde(default)]
+    hero_media: Vec<HeroMedia>,
+    /// Video ID -> display title, for expanding {{youtube:…}} tokens
+    /// in the body into embed HTML (site copy only).
+    #[serde(default)]
+    youtube_titles: std::collections::HashMap<String, String>,
     inline_files: Vec<InlineFile>,
 }
 
@@ -394,18 +423,47 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
         _ => unique_slug(paths, &payload.title, payload.current_slug.as_deref()),
     };
 
-    // 1) Originals -> temp/<slug>/ (hero images only, untouched format).
+    // Hero media: images become files; videos stay bare links/IDs.
+    // Validate video entries up front so a bad link fails fast.
+    let video_id_of = |m: &HeroMedia| -> Option<String> {
+        m.video_id
+            .as_deref()
+            .filter(|id| is_valid_youtube_id(id.trim()))
+            .map(|id| id.trim().to_string())
+            .or_else(|| m.url.as_deref().and_then(youtube_id_from_url))
+    };
+    for m in &payload.hero_media {
+        if m.kind != "image" && m.kind != "youtube" {
+            return Err(format!("Unknown hero media kind: {}", m.kind));
+        }
+        if m.kind == "youtube" && video_id_of(m).is_none() {
+            return Err(
+                "A hero YouTube video has no valid link. Paste a full YouTube URL and press Enter, or remove it."
+                    .into(),
+            );
+        }
+        if m.kind == "image" && m.path.as_deref().unwrap_or("").is_empty() {
+            return Err("A hero image is missing its file. Remove it or pick it again.".into());
+        }
+    }
+
+    // 1) Originals -> temp/<slug>/ (hero IMAGES only, untouched
+    // format; this folder is what X handoff + Shorts read, so videos
+    // deliberately never land here).
     let temp_dir = paths.temp_post_dir(&slug);
     std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
-    for (i, hf) in payload.hero_files.iter().enumerate() {
-        let src = PathBuf::from(&hf.path);
+    let mut img_seq = 0usize;
+    for m in payload.hero_media.iter().filter(|m| m.kind == "image") {
+        img_seq += 1;
+        let path = m.path.as_deref().unwrap_or("");
+        let src = PathBuf::from(path);
         if !src.exists() {
-            return Err(format!("Staged hero image missing: {}", hf.path));
+            return Err(format!("Staged hero image missing: {path}"));
         }
-        let ext = file_extension(&hf.name);
+        let ext = file_extension(m.name.as_deref().unwrap_or(""));
         let dest = temp_dir.join(format!(
             "hero-{}.{}",
-            i + 1,
+            img_seq,
             if ext.is_empty() { "png" } else { &ext }
         ));
         std::fs::copy(&src, &dest).map_err(|e| format!("Could not stage hero image: {e}"))?;
@@ -424,11 +482,21 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
     }
     std::fs::create_dir_all(&img_dir).map_err(|e| e.to_string())?;
 
+    // Convert images (numbered among images only); remember each
+    // media index's site path for the ordered gallery build below.
     let mut hero_webp: Vec<String> = Vec::new();
-    for (i, hf) in payload.hero_files.iter().enumerate() {
-        let out = img_dir.join(format!("hero-{}.webp", i + 1));
-        convert_to_webp(paths, Path::new(&hf.path), &out)?;
-        hero_webp.push(format!("/img/announcements/{slug}/hero-{}.webp", i + 1));
+    let mut webp_by_media: std::collections::HashMap<usize, String> = HashMap::new();
+    let mut img_seq = 0usize;
+    for (idx, m) in payload.hero_media.iter().enumerate() {
+        if m.kind != "image" {
+            continue;
+        }
+        img_seq += 1;
+        let out = img_dir.join(format!("hero-{img_seq}.webp"));
+        convert_to_webp(paths, Path::new(m.path.as_deref().unwrap_or("")), &out)?;
+        let site_path = format!("/img/announcements/{slug}/hero-{img_seq}.webp");
+        webp_by_media.insert(idx, site_path.clone());
+        hero_webp.push(site_path);
     }
 
     let mut body = payload.body.clone();
@@ -441,33 +509,77 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
     if body.contains("blogster-inline://") {
         return Err("An inline image is referenced in the text but was not attached. Remove the marker or insert the image again.".into());
     }
+    // Local copy keeps {{youtube:…}} tokens (editor chips); the site
+    // copy gets click-to-play embed HTML expanded in their place.
+    let local_body = body.clone();
+    let site_body = expand_youtube_tokens(&body, &payload.youtube_titles)?;
 
     // 3) Frontmatter + article file in the site repo.
     let pub_date = existing
         .as_ref()
         .map(|m| m.pub_date.clone())
         .unwrap_or_else(today_utc);
-    let gallery: Vec<(String, String, Option<String>)> = hero_webp
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(i, src)| {
-            (
-                src.clone(),
-                payload.hero_alts.get(i).cloned().unwrap_or_default(),
-                payload.gallery_captions.get(i).cloned().flatten(),
-            )
-        })
-        .collect();
+    // Ordered gallery: the FIRST IMAGE is the cover (cards/OG need a
+    // picture); every other item — images and videos alike — keeps
+    // its editor order in `images:`.
+    let mut hero_image: Option<String> = None;
+    let mut hero_alt: Option<String> = None;
+    let mut gallery_entries: Vec<GalleryEntry> = Vec::new();
+    let mut gallery_meta: Vec<GalleryImage> = Vec::new();
+    for (idx, m) in payload.hero_media.iter().enumerate() {
+        let caption = m.caption.clone().filter(|c| !c.trim().is_empty());
+        if m.kind == "youtube" {
+            let id = video_id_of(m).unwrap_or_default();
+            let title = m
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| payload.youtube_titles.get(&id).cloned());
+            gallery_entries.push(GalleryEntry {
+                src: None,
+                youtube_id: Some(id.clone()),
+                title: title.clone(),
+                alt: m.alt.clone().unwrap_or_default(),
+                caption: caption.clone(),
+            });
+            gallery_meta.push(GalleryImage {
+                src: String::new(),
+                youtube_id: Some(id),
+                title,
+                alt: m.alt.clone().unwrap_or_default(),
+                caption,
+            });
+        } else if let Some(src) = webp_by_media.get(&idx) {
+            if hero_image.is_none() {
+                hero_image = Some(src.clone());
+                hero_alt = m.alt.clone();
+            } else {
+                gallery_entries.push(GalleryEntry {
+                    src: Some(src.clone()),
+                    youtube_id: None,
+                    title: None,
+                    alt: m.alt.clone().unwrap_or_default(),
+                    caption: caption.clone(),
+                });
+                gallery_meta.push(GalleryImage {
+                    src: src.clone(),
+                    youtube_id: None,
+                    title: None,
+                    alt: m.alt.clone().unwrap_or_default(),
+                    caption,
+                });
+            }
+        }
+    }
     let md = build_frontmatter_markdown(
         &payload.title,
         &payload.description,
         &pub_date,
         &tags,
-        hero_webp.first().map(|s| s.as_str()),
-        payload.hero_alts.first().map(|s| s.as_str()),
-        &gallery,
-        &body,
+        hero_image.as_deref(),
+        hero_alt.as_deref(),
+        &gallery_entries,
+        &site_body,
     );
     let site_file = content_dir.join(format!("{slug}.md"));
     std::fs::write(&site_file, &md).map_err(|e| format!("Could not write post file: {e}"))?;
@@ -482,15 +594,9 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
         link: payload.link.trim().to_string(),
         pub_date: pub_date.clone(),
         updated_date: if is_update { Some(today_utc()) } else { None },
-        hero_image: hero_webp.first().cloned(),
-        gallery: gallery
-            .iter()
-            .map(|(src, alt, cap)| GalleryImage {
-                src: src.clone(),
-                alt: alt.clone(),
-                caption: cap.clone(),
-            })
-            .collect(),
+        hero_image: hero_image.clone(),
+        hero_alt: hero_alt.clone(),
+        gallery: gallery_meta.clone(),
         x_text: x_text.clone(),
         video_status: if is_update {
             existing
@@ -506,7 +612,7 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
         video_progress: existing.as_ref().and_then(|m| m.video_progress),
         youtube_video_id: existing.as_ref().and_then(|m| m.youtube_video_id.clone()),
     };
-    save_post_local(paths, &meta, &body).map_err(|e| e.to_string())?;
+    save_post_local(paths, &meta, &local_body).map_err(|e| e.to_string())?;
 
     let mut settings2 = settings.clone();
     remember_tags(&mut settings2, &tags);
@@ -685,6 +791,37 @@ fn copy_text(_state: tauri::State<'_, AppState>, text: String) -> Result<(), Str
     let mut clip = Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
     clip.set_text(text)
         .map_err(|e| format!("Could not copy to clipboard: {e}"))
+}
+
+/// Resolve a YouTube URL/ID to its canonical video ID + title (via
+/// YouTube's public oEmbed endpoint — no API key needed). Title is
+/// "" when offline/unavailable; the ID always resolves locally.
+#[tauri::command]
+async fn youtube_resolve(url: String) -> Result<serde_json::Value, String> {
+    let id = youtube_id_from_url(&url).ok_or_else(|| {
+        "That doesn't look like a YouTube link. Paste a watch, youtu.be, Shorts or embed URL (or the 11-character video ID)."
+            .to_string()
+    })?;
+    let watch = format!("https://www.youtube.com/watch?v={id}");
+    let endpoint = format!(
+        "https://www.youtube.com/oembed?url={}&format=json",
+        url_encode(&watch)
+    );
+    let title = tauri::async_runtime::spawn_blocking(move || {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent("Blogster")
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .ok()?;
+        let resp = client.get(&endpoint).send().ok()?;
+        let json: serde_json::Value = resp.json().ok()?;
+        json.get("title")?.as_str().map(|s| s.to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    Ok(serde_json::json!({ "id": id, "title": title, "url": watch }))
 }
 
 /// X handoff for a freshly published post: clipboard + compose tab +
@@ -1064,6 +1201,7 @@ fn main() {
             open_folder,
             copy_text,
             prepare_x_handoff,
+            youtube_resolve,
             generate_video_start,
             youtube_connect,
             youtube_disconnect,

@@ -203,6 +203,17 @@ body.sidebar-collapsed #sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
 .hero-item__fields { display: flex; flex-direction: column; gap: 0.35rem; }
 .hero-item__fields input { padding: 0.35rem 0.6rem; font-size: 0.85rem; border-radius: 7px; }
 .hero-item__badge { font-family: var(--font-mono); font-size: 0.65rem; letter-spacing: 0.1em; color: var(--accent-ink); text-transform: uppercase; }
+.hero-item__badge--video { color: #ff5470; }
+.hero-item__title {
+  font-size: 0.82rem; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.hero-item__thumb-wrap { position: relative; }
+.hero-item__thumb-play {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: 1.9rem; height: 1.35rem; border-radius: 0.45rem;
+  background: #f03; display: grid; place-items: center; pointer-events: none;
+}
 .chips { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-top: 0.6rem; min-height: 1.8rem; }
 .chip {
   display: inline-flex; align-items: center; gap: 0.35rem;
@@ -233,8 +244,36 @@ body.sidebar-collapsed #sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
   border-radius: 7px; color: var(--muted); font-size: 0.85rem;
 }
 .toolbar button:hover { background: var(--bg-sunken); color: var(--ink-strong); }
-.editor-wrap { position: relative; }
-.editor-wrap textarea { border-radius: 0 0 10px 10px; font-family: var(--font-mono); font-size: 0.92rem; }
+.editor-wrap { position: relative; background: var(--bg-raised); border-radius: 0 0 10px 10px; }
+/* Highlight layer behind the textarea: mirrors the text exactly and
+   renders {{youtube:ID}} tokens as fixed-width chips (23ch = the
+   token's own length, so following text never shifts). The textarea
+   text itself is transparent; the caret stays visible. */
+.editor-highlight {
+  position: absolute; inset: 1px; z-index: 1;
+  margin: 0; overflow: hidden; pointer-events: none;
+  padding: 0.55rem 0.8rem;
+  font-family: var(--font-mono); font-size: 0.92rem; line-height: 1.55;
+  white-space: pre-wrap; word-wrap: break-word;
+  color: var(--ink);
+}
+.editor-wrap textarea {
+  position: relative; z-index: 2;
+  border-radius: 0 0 10px 10px; font-family: var(--font-mono); font-size: 0.92rem;
+  background: transparent; color: transparent; caret-color: var(--ink-strong);
+}
+.editor-wrap textarea::placeholder { color: var(--faint); }
+.yt-chip {
+  display: inline-block; box-sizing: border-box;
+  width: 23ch; height: 1.3em; line-height: 1.3em;
+  padding: 0 0.4ch;
+  border: 1px solid rgba(255, 51, 85, 0.55); border-radius: 6px;
+  background: rgba(255, 51, 85, 0.16);
+  overflow: hidden; white-space: nowrap; vertical-align: -0.28em;
+}
+.yt-chip svg { vertical-align: -0.12em; margin-right: 0.35ch; }
+.yt-chip__title { overflow: hidden; text-overflow: ellipsis; }
+.yt-chip--editing { border-style: dashed; color: var(--muted); width: auto; max-width: 23ch; }
 .float-toolbar {
   position: absolute; z-index: 40;
   display: flex; gap: 0.25rem;
@@ -277,7 +316,46 @@ body.sidebar-collapsed #sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
 .post-prose strong { color: var(--ink-strong); }
 .post-prose a { color: var(--accent-ink); }
 .post-prose ul, .post-prose ol { padding-left: 1.4rem; }
-.post-prose blockquote { border-left: 2px solid var(--accent); padding-left: 1.1rem; color: var(--ink-strong); font-weight: 600; }
+.post-prose blockquote {
+  border-left: 3px solid var(--accent); padding: 0.15em 0 0.15em 1.6rem;
+  margin-left: 0.25rem; font-style: italic; color: var(--ink);
+}
+.post-prose blockquote p { color: var(--ink); font-size: 1.08em; line-height: 1.65; margin: 0; }
+/* YouTube embed facade (preview mirrors the website) */
+.yt-embed {
+  position: relative; aspect-ratio: 16 / 9; max-width: 44rem;
+  margin: 2em auto; border: 1px solid var(--line); border-radius: 10px;
+  overflow: hidden; background: #000;
+}
+.yt-embed__facade {
+  display: block; position: relative; width: 100%; height: 100%;
+  padding: 0; border: 0; background: #000; cursor: pointer;
+}
+.post-prose .yt-embed__facade img {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: cover; border: 0; border-radius: 0; margin: 0; display: block;
+}
+.yt-embed__play {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: 4.4rem; height: 3rem; border-radius: 0.85rem; background: #f03;
+  display: grid; place-items: center;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+}
+.yt-embed__title {
+  position: absolute; left: 0; right: 0; bottom: 0;
+  padding: 2.4rem 1rem 0.8rem; text-align: left; color: #fff;
+  font-weight: 600; font-size: 0.98rem; line-height: 1.35;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.78));
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.yt-embed iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+.preview-gallery__main .yt-embed { width: 100%; margin: 0; }
+.preview-gallery__thumb-wrap { position: relative; flex: 0 0 auto; }
+.preview-gallery__thumb-play {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: 1.7rem; height: 1.25rem; border-radius: 0.4rem; background: #f03;
+  display: grid; place-items: center; pointer-events: none;
+}
 .post-prose code { font-family: var(--font-mono); font-size: 0.85em; background: var(--bg-sunken); padding: 0.12em 0.35em; border-radius: 6px; }
 .post-prose pre { background: var(--bg-sunken); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; overflow-x: auto; }
 .post-prose pre code { background: none; padding: 0; }

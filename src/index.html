@@ -72,11 +72,12 @@
         </label>
 
         <div class="field">
-          <span>Hero Images <small>(first becomes the cover; drag order = gallery order)</small></span>
+          <span>Hero Media <small>(first image becomes the cover; order = gallery order; videos are embedded YouTube links — nothing is stored)</small></span>
           <div id="hero-dropzone" class="dropzone">
             <input id="hero-input" type="file" accept="image/*" multiple hidden />
             <button type="button" id="btn-pick-hero" class="btn btn--ghost">Choose images…</button>
-            <span class="dropzone__hint">or drop images here — originals stay in <code>temp/&lt;slug&gt;/</code> for X &amp; YouTube</span>
+            <button type="button" id="btn-add-video" class="btn btn--ghost">▶ YouTube video…</button>
+            <span class="dropzone__hint">or drop images here — originals stay in <code>temp/&lt;slug&gt;/</code> for X &amp; the Short (videos excluded)</span>
           </div>
           <div id="hero-list" class="hero-list"></div>
         </div>
@@ -117,8 +118,13 @@
             <button type="button" data-md="quote" title="Quote">❝</button>
             <button type="button" data-md="hr" title="Divider">—</button>
             <button type="button" data-md="image" title="Insert image">🖼 Image</button>
+            <button type="button" data-md="youtube" title="Insert YouTube embed — paste the link, press Enter">
+              <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" style="vertical-align:-3px"><rect x="1.5" y="5" width="21" height="14" rx="4" fill="#f03"/><path d="M10 9.2v5.6L15 12z" fill="#fff"/></svg>
+              YouTube
+            </button>
           </div>
           <div class="editor-wrap">
+            <pre id="body-highlight" class="editor-highlight" aria-hidden="true"></pre>
             <textarea id="f-body" rows="18" placeholder="Write the article…"></textarea>
             <div id="float-toolbar" class="float-toolbar" hidden>
               <button type="button" data-md="bold"><b>B</b></button>

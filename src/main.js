@@ -36,8 +36,29 @@ let posts = [];
 let bodyCache = {};
 let currentSlug = null;
 let editingSlug = null;
-let heroes = []; // {path,name,alt,caption,previewUrl}
+let heroes = []; // image: {kind:'image',path,name,alt,caption,previewUrl}
+                 // video: {kind:'youtube',videoId,url,title,alt,caption,previewUrl}
 let inlineFiles = new Map(); // token -> {path,name}
+let ytTitles = {}; // videoId -> title (chip + embed labels)
+const ytFetching = new Set();
+const ytThumbUrl = (id) => `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+const ytWatchUrl = (id) => `https://www.youtube.com/watch?v=${id}`;
+const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const YT_PLAY_SVG =
+  '<svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><rect x="1.5" y="5" width="21" height="14" rx="4" fill="#f03"/><path d="M10 9.2v5.6L15 12z" fill="#fff"/></svg>';
+async function fetchYtTitle(id) {
+  if (id in ytTitles || ytFetching.has(id)) return ytTitles[id] || '';
+  ytFetching.add(id);
+  try {
+    const r = await invoke('youtube_resolve', { url: ytWatchUrl(id) });
+    ytTitles[id] = r.title || '';
+  } catch {
+    ytTitles[id] = '';
+  } finally {
+    ytFetching.delete(id);
+  }
+  return ytTitles[id] || '';
+}
 let editorTags = [];
 let videoPollTimer = 0;
 let uploadAfterRenderSlug = null;
@@ -112,6 +133,7 @@ async function addHeroFiles(fileList) {
     if (!file.type.startsWith('image/')) continue;
     const path = await stageFile(file);
     heroes.push({
+      kind: 'image',
       path,
       name: file.name,
       alt: file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' '),
@@ -121,38 +143,109 @@ async function addHeroFiles(fileList) {
   }
   renderHeroes();
 }
+async function resolveHeroVideo(h, rawUrl) {
+  const url = (rawUrl || '').trim();
+  if (!url) return;
+  try {
+    const r = await invoke('youtube_resolve', { url });
+    h.videoId = r.id;
+    h.url = r.url;
+    h.title = r.title || '';
+    h.alt = r.title || '';
+    h.previewUrl = ytThumbUrl(r.id);
+    if (r.title) ytTitles[r.id] = r.title;
+    renderHeroes();
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+function addHeroVideo() {
+  heroes.push({
+    kind: 'youtube',
+    videoId: '',
+    url: '',
+    title: '',
+    alt: '',
+    caption: '',
+    previewUrl: '',
+  });
+  renderHeroes();
+  const inputs = $$('#hero-list .hero-item__url');
+  inputs[inputs.length - 1]?.focus();
+}
 function renderHeroes() {
   const wrap = $('#hero-list');
   wrap.innerHTML = '';
+  const firstImageIdx = heroes.findIndex((h) => h.kind !== 'youtube');
   heroes.forEach((h, i) => {
+    const isVideo = h.kind === 'youtube';
     const row = document.createElement('div');
     row.className = 'hero-item';
+    const thumbWrap = document.createElement('div');
+    thumbWrap.className = 'hero-item__thumb-wrap';
     const img = document.createElement('img');
-    img.src = h.previewUrl;
+    img.src = h.previewUrl || '';
     img.alt = '';
+    thumbWrap.appendChild(img);
+    if (isVideo) {
+      const play = document.createElement('span');
+      play.className = 'hero-item__thumb-play';
+      play.innerHTML =
+        '<svg width="13" height="13" viewBox="0 0 24 24" fill="#fff"><path d="M8 5v14l11-7z"/></svg>';
+      thumbWrap.appendChild(play);
+    }
     const fields = document.createElement('div');
     fields.className = 'hero-item__fields';
     const badge = document.createElement('span');
-    badge.className = 'hero-item__badge';
-    badge.textContent = i === 0 ? 'Hero (cover)' : `Gallery ${i}`;
-    const alt = document.createElement('input');
-    alt.placeholder = 'Alt text';
-    alt.value = h.alt || '';
-    alt.addEventListener('input', () => (h.alt = alt.value));
+    badge.className = 'hero-item__badge' + (isVideo ? ' hero-item__badge--video' : '');
+    badge.textContent = isVideo
+      ? `▶ Video · Gallery ${i + 1}`
+      : i === firstImageIdx
+        ? 'Hero (cover) · Gallery 1'
+        : `Gallery ${i + 1}`;
+    fields.appendChild(badge);
+    if (isVideo) {
+      const urlInput = document.createElement('input');
+      urlInput.className = 'hero-item__url';
+      urlInput.placeholder = 'Paste a YouTube link, press Enter…';
+      urlInput.value = h.url || '';
+      urlInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          resolveHeroVideo(h, urlInput.value);
+        }
+      });
+      urlInput.addEventListener('blur', () => {
+        if (urlInput.value.trim() && urlInput.value.trim() !== h.url) {
+          resolveHeroVideo(h, urlInput.value);
+        }
+      });
+      const title = document.createElement('span');
+      title.className = 'hero-item__title';
+      title.textContent = h.title || (h.videoId ? 'YouTube video' : 'No video link yet');
+      title.title = h.title || '';
+      fields.append(urlInput, title);
+    } else {
+      const alt = document.createElement('input');
+      alt.placeholder = 'Alt text';
+      alt.value = h.alt || '';
+      alt.addEventListener('input', () => (h.alt = alt.value));
+      fields.appendChild(alt);
+    }
     const cap = document.createElement('input');
     cap.placeholder = 'Caption (optional)';
     cap.value = h.caption || '';
     cap.addEventListener('input', () => (h.caption = cap.value));
-    fields.append(badge, alt, cap);
+    fields.appendChild(cap);
     const rm = document.createElement('button');
     rm.className = 'icon-btn icon-btn--danger';
     rm.textContent = '✕';
-    rm.title = 'Remove image';
+    rm.title = isVideo ? 'Remove video' : 'Remove image';
     rm.addEventListener('click', () => {
       heroes.splice(i, 1);
       renderHeroes();
     });
-    row.append(img, fields, rm);
+    row.append(thumbWrap, fields, rm);
     wrap.appendChild(row);
   });
 }
@@ -203,6 +296,18 @@ function applyMd(kind) {
     $('#inline-input').click();
     return;
   }
+  if (kind === 'youtube') {
+    // Inserts an editable tag on its own line; caret lands inside it
+    // so the user can paste the link and press Enter to finalize.
+    const s = ta.selectionStart ?? ta.value.length;
+    const insert = '\n{{youtube:}}\n';
+    ta.setRangeText(insert, s, ta.selectionEnd ?? s, 'end');
+    ta.focus();
+    const caret = s + insert.indexOf('}}');
+    ta.selectionStart = ta.selectionEnd = caret;
+    syncHighlight();
+    return;
+  }
   const s = ta.selectionStart ?? ta.value.length;
   const e = ta.selectionEnd ?? ta.value.length;
   const sel = ta.value.slice(s, e);
@@ -243,6 +348,7 @@ function applyMd(kind) {
   ta.focus();
   if (cursorOffset) ta.selectionStart = ta.selectionEnd += cursorOffset;
   hideFloatToolbar();
+  syncHighlight();
 }
 
 async function insertInlineImage(file) {
@@ -255,6 +361,7 @@ async function insertInlineImage(file) {
   const md = `\n![${alt}](blogster-inline://${token})\n`;
   ta.setRangeText(md, ta.selectionStart ?? ta.value.length, ta.selectionEnd ?? ta.value.length, 'end');
   ta.focus();
+  syncHighlight();
 }
 
 // caret pixel position via a mirror div (for the floating toolbar)
@@ -300,6 +407,91 @@ function hideFloatToolbar() {
   $('#float-toolbar').hidden = true;
 }
 
+// ------------------------------------------------------------ youtube tags (editor chips)
+// The body is a textarea; a highlight <pre> sits behind it mirroring
+// the text. {{youtube:ID}} tokens render as chips exactly 23ch wide
+// (the token's own length) so surrounding text never shifts.
+function findYtToken(text, pos) {
+  const re = /\{\{youtube:([^\n}]*)\}\}/g;
+  let m;
+  while ((m = re.exec(text))) {
+    if (pos >= m.index && pos <= m.index + m[0].length) {
+      return { start: m.index, end: m.index + m[0].length, inner: m[1] };
+    }
+  }
+  return null;
+}
+function syncHighlight() {
+  const ta = $('#f-body');
+  const hl = $('#body-highlight');
+  if (!ta || !hl) return;
+  const text = ta.value;
+  let html = '';
+  let last = 0;
+  const re = /\{\{youtube:([^\n}]*)\}\}/g;
+  let m;
+  let needsFetch = null;
+  while ((m = re.exec(text))) {
+    html += escapeHtml(text.slice(last, m.index));
+    const inner = m[1].trim();
+    if (YT_ID_RE.test(inner)) {
+      const title = ytTitles[inner] || 'YouTube video';
+      html +=
+        `<span class="yt-chip" title="${escapeHtml(title)}">${YT_PLAY_SVG}` +
+        `<span class="yt-chip__title">${escapeHtml(title)}</span></span>`;
+      if (!(inner in ytTitles)) needsFetch = inner;
+    } else {
+      html += `<span class="yt-chip yt-chip--editing">${inner ? escapeHtml(inner) : '▶ paste link + Enter'}</span>`;
+    }
+    last = m.index + m[0].length;
+  }
+  html += escapeHtml(text.slice(last));
+  hl.innerHTML = html + '\n';
+  hl.scrollTop = ta.scrollTop;
+  hl.scrollLeft = ta.scrollLeft;
+  if (needsFetch) {
+    fetchYtTitle(needsFetch).then(() => syncHighlight());
+  }
+}
+async function finalizeYtTokenAtCaret() {
+  const ta = $('#f-body');
+  const tok = findYtToken(ta.value, ta.selectionStart ?? 0);
+  if (!tok) return false;
+  const raw = tok.inner.trim();
+  if (!raw) {
+    toast('Paste a YouTube link into the tag first, then press Enter.');
+    return true;
+  }
+  try {
+    const r = await invoke('youtube_resolve', { url: raw });
+    ytTitles[r.id] = r.title || '';
+    ta.setRangeText(`{{youtube:${r.id}}}`, tok.start, tok.end, 'end');
+    ta.focus();
+    syncHighlight();
+  } catch (e) {
+    toast(String(e), true);
+  }
+  return true;
+}
+function ytFacadeHtml(id, title) {
+  const t = escapeHtml(title || 'YouTube video');
+  return (
+    `<div class="yt-embed" data-video-id="${id}">` +
+    `<button type="button" class="yt-embed__facade" data-yt-play data-video-id="${id}" data-video-title="${t}" aria-label="Play video: ${t}">` +
+    `<img src="${ytThumbUrl(id)}" alt="" loading="lazy" />` +
+    `<span class="yt-embed__play" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="#fff"><path d="M8 5v14l11-7z"/></svg></span>` +
+    `<span class="yt-embed__title">${t}</span></button></div>`
+  );
+}
+function loadYtFacade(btn) {
+  const box = btn.closest?.('.yt-embed');
+  const id = btn.dataset.videoId || '';
+  if (!box || !YT_ID_RE.test(id)) return;
+  const title = escapeHtml(btn.dataset.videoTitle || 'YouTube video');
+  box.innerHTML =
+    `<iframe src="https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0" title="${title}" loading="lazy" allowfullscreen allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"></iframe>`;
+}
+
 // ------------------------------------------------------------ markdown rendering (preview)
 const escapeHtml = (s) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -331,6 +523,19 @@ function renderMarkdown(src, imgResolver) {
       while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
       i++;
       html += `<pre><code>${escapeHtml(buf.join('\n'))}</code></pre>`;
+      continue;
+    }
+    const yt = line.match(/^\{\{youtube:([A-Za-z0-9_-]{11})\}\}$/);
+    if (yt) {
+      flushPara();
+      html += ytFacadeHtml(yt[1], ytTitles[yt[1]] || '');
+      i++;
+      continue;
+    }
+    if (line.includes('{{youtube:')) {
+      flushPara();
+      html += `<p>▶ YouTube tag not finished — paste the link in the editor and press Enter.</p>`;
+      i++;
       continue;
     }
     const img = line.match(/!\[([^\]]*)\]\(([^)]+)\)/);
@@ -551,37 +756,64 @@ async function openPreview(slug) {
   $('#preview-title').textContent = meta.title;
   $('#preview-meta').textContent =
     `${meta.pub_date}${meta.tags.length ? ' · ' + meta.tags.map((t) => '#' + t).join(' ') : ''}`;
-  // gallery
-  const gallery = [];
-  if (meta.hero_image) gallery.push(meta.hero_image);
-  (meta.gallery || []).forEach((g) => gallery.push(g.src));
+  // gallery (images + YouTube videos, in publish order)
+  const items = [];
+  if (meta.hero_image) items.push({ kind: 'image', src: meta.hero_image });
+  (meta.gallery || []).forEach((g) => {
+    if (g.youtube_id) items.push({ kind: 'youtube', id: g.youtube_id, title: g.title || '' });
+    else if (g.src) items.push({ kind: 'image', src: g.src });
+  });
+  for (const it of items) {
+    if (it.kind === 'youtube' && !it.title) it.title = await fetchYtTitle(it.id);
+  }
   const gwrap = $('#preview-gallery');
   gwrap.innerHTML = '';
-  if (gallery.length) {
+  if (items.length) {
     const urls = [];
-    for (const gp of gallery) {
-      try { urls.push(await dataUrlForSitePath(gp)); } catch { urls.push(gp); }
+    for (const it of items) {
+      if (it.kind !== 'image') { urls.push(ytThumbUrl(it.id)); continue; }
+      try { urls.push(await dataUrlForSitePath(it.src)); } catch { urls.push(it.src); }
     }
     const main = document.createElement('div');
     main.className = 'preview-gallery__main';
-    const img = document.createElement('img');
-    img.src = urls[0];
-    img.alt = meta.title;
-    main.appendChild(img);
+    const showItem = (idx) => {
+      const it = items[idx];
+      main.innerHTML = '';
+      if (it.kind === 'youtube') {
+        main.innerHTML = ytFacadeHtml(it.id, it.title);
+      } else {
+        const img = document.createElement('img');
+        img.src = urls[idx];
+        img.alt = meta.title;
+        main.appendChild(img);
+      }
+    };
+    showItem(0);
     gwrap.appendChild(main);
-    if (gallery.length > 1) {
+    if (items.length > 1) {
       const thumbs = document.createElement('div');
       thumbs.className = 'preview-gallery__thumbs';
-      urls.forEach((u, i) => {
+      items.forEach((it, idx) => {
+        const wrapTh = document.createElement('span');
+        wrapTh.className = 'preview-gallery__thumb-wrap';
         const th = document.createElement('img');
-        th.src = u;
+        th.src = urls[idx];
         th.alt = '';
-        if (i === 0) th.classList.add('is-active');
+        th.title = it.kind === 'youtube' ? `▶ ${it.title || 'YouTube video'}` : '';
+        if (idx === 0) th.classList.add('is-active');
+        wrapTh.appendChild(th);
+        if (it.kind === 'youtube') {
+          const play = document.createElement('span');
+          play.className = 'preview-gallery__thumb-play';
+          play.innerHTML =
+            '<svg width="12" height="12" viewBox="0 0 24 24" fill="#fff"><path d="M8 5v14l11-7z"/></svg>';
+          wrapTh.appendChild(play);
+        }
         th.addEventListener('click', () => {
-          img.src = u;
-          thumbs.querySelectorAll('img').forEach((x, xi) => x.classList.toggle('is-active', xi === i));
+          showItem(idx);
+          thumbs.querySelectorAll('img').forEach((x, xi) => x.classList.toggle('is-active', xi === idx));
         });
-        thumbs.appendChild(th);
+        thumbs.appendChild(wrapTh);
       });
       gwrap.appendChild(thumbs);
     }
@@ -593,6 +825,9 @@ async function openPreview(slug) {
     if (src.startsWith('/')) {
       try { resolverMap[src] = await dataUrlForSitePath(src); } catch { resolverMap[src] = src; }
     }
+  }
+  for (const m of body.matchAll(/\{\{youtube:([A-Za-z0-9_-]{11})\}\}/g)) {
+    if (!(m[1] in ytTitles)) await fetchYtTitle(m[1]);
   }
   $('#preview-body').innerHTML = renderMarkdown(body, (s) => resolverMap[s] || s);
   const vs = $('#preview-video');
@@ -650,6 +885,7 @@ function resetEditor() {
   renderHeroes();
   renderTags();
   updateCounter();
+  syncHighlight();
 }
 async function loadIntoEditor(meta, body) {
   editingSlug = meta.slug;
@@ -662,10 +898,7 @@ async function loadIntoEditor(meta, body) {
   $('#editor-heading').textContent = 'Edit post';
   $('#btn-publish').textContent = 'Update Post';
   heroes = [];
-  const heroPaths = [];
-  if (meta.hero_image) heroPaths.push(meta.hero_image);
-  (meta.gallery || []).forEach((g) => heroPaths.push(g.src));
-  for (const gp of heroPaths) {
+  const pushImage = async (gp, alt, caption) => {
     let previewUrl = gp;
     let absPath = gp;
     try {
@@ -673,17 +906,36 @@ async function loadIntoEditor(meta, body) {
       previewUrl = await invoke('read_image_data_url', { path: absPath });
     } catch {}
     heroes.push({
+      kind: 'image',
       path: absPath,
       name: gp.split('/').pop() || gp,
-      alt: '',
-      caption: '',
+      alt: alt || '',
+      caption: caption || '',
       previewUrl,
     });
+  };
+  if (meta.hero_image) await pushImage(meta.hero_image, meta.hero_alt || '', '');
+  for (const g of meta.gallery || []) {
+    if (g.youtube_id) {
+      if (g.title) ytTitles[g.youtube_id] = g.title;
+      heroes.push({
+        kind: 'youtube',
+        videoId: g.youtube_id,
+        url: ytWatchUrl(g.youtube_id),
+        title: g.title || '',
+        alt: g.title || '',
+        caption: g.caption || '',
+        previewUrl: ytThumbUrl(g.youtube_id),
+      });
+    } else if (g.src) {
+      await pushImage(g.src, g.alt || '', g.caption || '');
+    }
   }
   inlineFiles.clear();
   renderHeroes();
   renderTags();
   updateCounter();
+  syncHighlight();
   showScreen('editor');
 }
 
@@ -699,9 +951,25 @@ async function doPublish(opts = {}) {
     tags: editorTags,
     link: $('#f-link').value,
     body: $('#f-body').value,
-    heroFiles: heroes.map((h) => ({ path: h.path, name: h.name })),
-    heroAlts: heroes.map((h) => h.alt || ''),
-    galleryCaptions: heroes.map((h) => h.caption || null),
+    heroMedia: heroes.map((h) =>
+      h.kind === 'youtube'
+        ? {
+            kind: 'youtube',
+            videoId: h.videoId || null,
+            url: h.url || null,
+            title: h.title || null,
+            alt: h.alt || null,
+            caption: h.caption || null,
+          }
+        : {
+            kind: 'image',
+            path: h.path,
+            name: h.name,
+            alt: h.alt || null,
+            caption: h.caption || null,
+          }
+    ),
+    youtubeTitles: { ...ytTitles },
     inlineFiles: [...inlineFiles.entries()].map(([token, v]) => ({ token, path: v.path, name: v.name })),
   };
   const btn = $('#btn-publish');
@@ -956,6 +1224,30 @@ async function init() {
         try { await insertInlineImage(file); } catch (err) { toast(String(err), true); }
       }
     }
+  });
+  $('#btn-add-video').addEventListener('click', (e) => {
+    e.stopPropagation(); // don't let the dropzone open the file picker
+    addHeroVideo();
+  });
+  body.addEventListener('input', syncHighlight);
+  body.addEventListener('scroll', () => {
+    const hl = $('#body-highlight');
+    if (hl) {
+      hl.scrollTop = body.scrollTop;
+      hl.scrollLeft = body.scrollLeft;
+    }
+  });
+  body.addEventListener('keydown', async (e) => {
+    if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey) return;
+    if (findYtToken(body.value, body.selectionStart ?? 0)) {
+      e.preventDefault();
+      await finalizeYtTokenAtCaret();
+    }
+  });
+  // Preview: click-to-play YouTube facades (gallery + body embeds)
+  $('#screen-preview').addEventListener('click', (e) => {
+    const btn = e.target.closest?.('[data-yt-play]');
+    if (btn) loadYtFacade(btn);
   });
   $('#inline-input').addEventListener('change', async (e) => {
     const f = e.target.files[0];

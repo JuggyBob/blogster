@@ -207,6 +207,77 @@ pub fn today_utc() -> String {
     ymd_from_days(secs.div_euclid(86_400))
 }
 
+/// HTML-escape for attribute/text contexts in generated embed markup.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// The click-to-play facade block written into the site Markdown for
+/// one YouTube embed. Only the video ID travels; the thumbnail loads
+/// from YouTube's CDN and the player only on click (handled by the
+/// site's embed script).
+pub fn youtube_embed_html(video_id: &str, title: &str) -> String {
+    let title = if title.trim().is_empty() {
+        "YouTube video"
+    } else {
+        title.trim()
+    };
+    let t = html_escape(title);
+    format!(
+        "<div class=\"yt-embed\" data-video-id=\"{id}\">\n  <button type=\"button\" class=\"yt-embed__facade\" data-yt-play data-video-id=\"{id}\" data-video-title=\"{t}\" aria-label=\"Play video: {t}\">\n    <img src=\"https://i.ytimg.com/vi/{id}/hqdefault.jpg\" alt=\"\" loading=\"lazy\" />\n    <span class=\"yt-embed__play\" aria-hidden=\"true\"><svg width=\"20\" height=\"20\" viewBox=\"0 0 24 24\" fill=\"#fff\" aria-hidden=\"true\"><path d=\"M8 5v14l11-7z\"/></svg></span>\n    <span class=\"yt-embed__title\">{t}</span>\n  </button>\n</div>",
+        id = video_id,
+        t = t
+    )
+}
+
+/// Expand Blogster-side `{{youtube:VIDEO_ID}}` tokens (which must sit
+/// on their own line) into embed HTML for the site copy of the post.
+/// The local copy keeps the tokens so the editor can render them as
+/// chips again. Unfinished tokens are an error, mirroring the
+/// inline-image marker check. `titles` maps video ID -> title.
+pub fn expand_youtube_tokens(
+    body: &str,
+    titles: &std::collections::HashMap<String, String>,
+) -> Result<String, String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("{{youtube:") {
+            let inner = trimmed
+                .strip_prefix("{{youtube:")
+                .and_then(|s| s.strip_suffix("}}"));
+            match inner {
+                Some(id) if crate::validate::is_valid_youtube_id(id.trim()) => {
+                    let id = id.trim();
+                    let title = titles.get(id).map(|s| s.as_str()).unwrap_or("");
+                    out.push(youtube_embed_html(id, title));
+                }
+                _ => {
+                    return Err(
+                        "A YouTube tag in the text is unfinished or invalid. Paste a full \
+                         YouTube link into the tag and press Enter, or remove the tag."
+                            .into(),
+                    );
+                }
+            }
+        } else if trimmed.contains("{{youtube:") {
+            return Err(
+                "YouTube tags must sit on their own line in the article body.".into(),
+            );
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    let mut joined = out.join("\n");
+    if body.ends_with('\n') {
+        joined.push('\n');
+    }
+    Ok(joined)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +358,26 @@ mod tests {
         assert_eq!(t["base_tree"], "abc123");
         assert_eq!(t["tree"][0]["sha"], "deadbeef");
         assert!(t["tree"][1]["sha"].is_null());
+    }
+
+    #[test]
+    fn youtube_token_expansion() {
+        let mut titles = std::collections::HashMap::new();
+        titles.insert("dQw4w9WgXcQ".to_string(), "A \"great\" video".to_string());
+        let body = "Intro.\n\n{{youtube:dQw4w9WgXcQ}}\n\nOutro.\n";
+        let out = expand_youtube_tokens(body, &titles).unwrap();
+        assert!(out.contains("data-video-id=\"dQw4w9WgXcQ\""));
+        assert!(out.contains("A &quot;great&quot; video"));
+        assert!(out.contains("i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"));
+        assert!(out.starts_with("Intro.\n\n<div class=\"yt-embed\""));
+        assert!(out.ends_with("Outro.\n"));
+        // Unfinished/invalid tokens error out.
+        assert!(expand_youtube_tokens("{{youtube:}}", &titles).is_err());
+        assert!(expand_youtube_tokens("{{youtube:short}}", &titles).is_err());
+        assert!(expand_youtube_tokens("text {{youtube:dQw4w9WgXcQ}} more", &titles).is_err());
+        // Untitled videos fall back gracefully.
+        let out2 = expand_youtube_tokens("{{youtube:aqz-KE-bpKQ}}", &titles).unwrap();
+        assert!(out2.contains("YouTube video"));
     }
 
     #[test]

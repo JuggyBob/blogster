@@ -58,6 +58,51 @@ pub fn slugify(title: &str) -> String {
     }
 }
 
+/// A YouTube video ID is exactly 11 chars of [A-Za-z0-9_-].
+pub fn is_valid_youtube_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Extract a video ID from a bare ID or any common YouTube URL form
+/// (watch?v=, youtu.be/, /shorts/, /embed/, /live/, /v/).
+pub fn youtube_id_from_url(input: &str) -> Option<String> {
+    let u = input.trim();
+    if is_valid_youtube_id(u) {
+        return Some(u.to_string());
+    }
+    let take_id = |s: &str| -> Option<String> {
+        let end = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(s.len());
+        let cand = &s[..end];
+        if is_valid_youtube_id(cand) {
+            Some(cand.to_string())
+        } else {
+            None
+        }
+    };
+    for marker in ["youtu.be/", "/shorts/", "/embed/", "/live/", "/v/"] {
+        if let Some(pos) = u.find(marker) {
+            if let Some(id) = take_id(&u[pos + marker.len()..]) {
+                return Some(id);
+            }
+        }
+    }
+    if let Some(q) = u.find('?') {
+        for pair in u[q + 1..].split('&') {
+            if let Some(v) = pair.strip_prefix("v=") {
+                if let Some(id) = take_id(v) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn char_weight(ch: char) -> usize {
     let cp = ch as u32;
     // Wide ranges (CJK, fullwidth, emoji-ish blocks) count double on X.
@@ -251,6 +296,18 @@ fn yaml_quote(s: &str) -> String {
     out
 }
 
+/// One gallery entry in the site frontmatter: either a local image
+/// (`src`) or a YouTube video (`youtube_id`, stored as a bare ID —
+/// the player and thumbnail load from YouTube at view time).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GalleryEntry {
+    pub src: Option<String>,
+    pub youtube_id: Option<String>,
+    pub title: Option<String>,
+    pub alt: String,
+    pub caption: Option<String>,
+}
+
 /// Build the Markdown file written into the site repo
 /// (`src/content/announcements/<slug>.md`).
 pub fn build_frontmatter_markdown(
@@ -260,7 +317,7 @@ pub fn build_frontmatter_markdown(
     tags: &[String],
     hero_image: Option<&str>,
     hero_alt: Option<&str>,
-    gallery: &[(String, String, Option<String>)], // (src, alt, caption)
+    gallery: &[GalleryEntry],
     body: &str,
 ) -> String {
     let mut fm = String::new();
@@ -287,10 +344,21 @@ pub fn build_frontmatter_markdown(
     }
     if !gallery.is_empty() {
         fm.push_str("images:\n");
-        for (src, alt, caption) in gallery {
-            fm.push_str(&format!("  - src: {}\n", yaml_quote(src)));
-            fm.push_str(&format!("    alt: {}\n", yaml_quote(alt)));
-            if let Some(cap) = caption {
+        for e in gallery {
+            if let Some(id) = &e.youtube_id {
+                fm.push_str(&format!("  - youtubeId: {}\n", yaml_quote(id)));
+                if let Some(t) = &e.title {
+                    if !t.is_empty() {
+                        fm.push_str(&format!("    title: {}\n", yaml_quote(t)));
+                    }
+                }
+            } else if let Some(src) = &e.src {
+                fm.push_str(&format!("  - src: {}\n", yaml_quote(src)));
+            }
+            if !e.alt.is_empty() {
+                fm.push_str(&format!("    alt: {}\n", yaml_quote(e.alt.trim())));
+            }
+            if let Some(cap) = &e.caption {
                 fm.push_str(&format!("    caption: {}\n", yaml_quote(cap)));
             }
         }
@@ -380,11 +448,13 @@ mod tests {
             &["rust".into(), "tauri".into()],
             Some("/img/announcements/x/hero-1.webp"),
             Some("alt text"),
-            &[(
-                "/img/announcements/x/hero-2.webp".into(),
-                "second".into(),
-                Some("cap".into()),
-            )],
+            &[GalleryEntry {
+                src: Some("/img/announcements/x/hero-2.webp".into()),
+                youtube_id: None,
+                title: None,
+                alt: "second".into(),
+                caption: Some("cap".into()),
+            }],
             "# Hello\n\nBody.",
         );
         assert!(md.starts_with("---\ntitle: \"A \\\"quoted\\\" title\"\n"));
@@ -394,6 +464,54 @@ mod tests {
         assert!(md.contains("heroImage: \"/img/announcements/x/hero-1.webp\"\n"));
         assert!(md.contains("caption: \"cap\"\n"));
         assert!(md.ends_with("# Hello\n\nBody.\n"));
+    }
+
+    #[test]
+    fn youtube_id_parsing() {
+        assert_eq!(youtube_id_from_url("dQw4w9WgXcQ").unwrap(), "dQw4w9WgXcQ");
+        assert_eq!(
+            youtube_id_from_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s").unwrap(),
+            "dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            youtube_id_from_url("https://youtu.be/dQw4w9WgXcQ?si=xyz").unwrap(),
+            "dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            youtube_id_from_url("https://www.youtube.com/shorts/dQw4w9WgXcQ").unwrap(),
+            "dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            youtube_id_from_url("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ").unwrap(),
+            "dQw4w9WgXcQ"
+        );
+        assert!(youtube_id_from_url("https://vimeo.com/12345").is_none());
+        assert!(youtube_id_from_url("not a url").is_none());
+        assert!(youtube_id_from_url("short").is_none());
+    }
+
+    #[test]
+    fn frontmatter_video_entry() {
+        let md = build_frontmatter_markdown(
+            "T",
+            "d",
+            "2026-12-31",
+            &[],
+            None,
+            None,
+            &[GalleryEntry {
+                src: None,
+                youtube_id: Some("dQw4w9WgXcQ".into()),
+                title: Some("A \"video\"".into()),
+                alt: String::new(),
+                caption: Some("watch".into()),
+            }],
+            "body",
+        );
+        assert!(md.contains("  - youtubeId: \"dQw4w9WgXcQ\"\n"));
+        assert!(md.contains("title: \"A \\\"video\\\"\"\n"));
+        assert!(md.contains("caption: \"watch\"\n"));
+        assert!(!md.contains("src:"));
     }
 
     #[test]
