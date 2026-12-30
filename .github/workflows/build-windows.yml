@@ -106,20 +106,24 @@ jobs:
           New-Item -ItemType Directory -Force "portable/bin/git" | Out-Null
           Invoke-WebRequest $gitUrl -OutFile mingit.zip
           Expand-Archive mingit.zip -DestinationPath "portable/bin/git" -Force
+          foreach ($doc in @("portable/bin/git/usr/share/doc", "portable/bin/git/mingw64/share/doc")) {
+            if (Test-Path $doc) { Remove-Item $doc -Recurse -Force }
+          }
 
-          # --- FFmpeg (BtbN static build; GPL — license file included) ---
-          Write-Host "Downloading ffmpeg..."
-          Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile ffmpeg.zip
-          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract -Force
-          $ff = Get-ChildItem -Recurse ffmpeg-extract -Filter "ffmpeg.exe" | Select-Object -First 1
-          $fp = Get-ChildItem -Recurse ffmpeg-extract -Filter "ffprobe.exe" | Select-Object -First 1
-          Copy-Item $ff.FullName "portable/bin/ffmpeg.exe"
-          if ($fp) { Copy-Item $fp.FullName "portable/bin/ffprobe.exe" }
-          $licSrc = Split-Path $ff.FullName -Parent | Split-Path -Parent
-          $lic = Get-ChildItem $licSrc -Filter "LICENSE*" | Select-Object -First 1
+          # --- FFmpeg (smaller static build; GPL — license file included) ---
+          # NOTE: no ffprobe — Blogster probes duration via `ffmpeg -i`.
+          Write-Host "Downloading ffmpeg (static build)..."
+          Invoke-WebRequest "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.7z" -OutFile ffmpeg.7z
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip) { $sevenZip = "C:\Program Files\7-Zip\7z.exe" }
+          & $sevenZip x ffmpeg.7z -offmpeg-extract -y | Out-Null
+          $ff = Get-ChildItem -Recurse ffmpeg-extract -File | Where-Object { $_.Name -like "ffmpeg*" } | Select-Object -First 1
+          if (-not $ff) { throw "ffmpeg binary not found in static archive" }
+          Copy-Item $ff.FullName "portable/bin/ffmpeg.exe" -Force
+          $lic = Get-ChildItem -Recurse ffmpeg-extract -File | Where-Object { $_.Name -like "LICENSE*" -or $_.Name -like "COPYING*" } | Select-Object -First 1
           if ($lic) { Copy-Item $lic.FullName "portable/bin/FFMPEG-LICENSE.txt" }
           @"
-          FFmpeg builds: https://github.com/BtbN/FFmpeg-Builds (GPLv3 build).
+          FFmpeg static builds: https://johnvansickle.com/ffmpeg/ (GPLv3 build).
           Source: https://ffmpeg.org/download.html — FFmpeg is licensed under the GPL;
           this bundle includes the license text (FFMPEG-LICENSE.txt) where provided
           by the build. GitHub CLI and Git are MIT/GPL-2.0 respectively; see each
