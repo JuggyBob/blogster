@@ -110,20 +110,18 @@ jobs:
             if (Test-Path $doc) { Remove-Item $doc -Recurse -Force }
           }
 
-          # --- FFmpeg (smaller static build; GPL — license file included) ---
+          # --- FFmpeg (Gyan essentials build; GPL — license file included) ---
           # NOTE: no ffprobe — Blogster probes duration via `ffmpeg -i`.
-          Write-Host "Downloading ffmpeg (static build)..."
-          Invoke-WebRequest "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.7z" -OutFile ffmpeg.7z
-          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
-          if (-not $sevenZip) { $sevenZip = "C:\Program Files\7-Zip\7z.exe" }
-          & $sevenZip x ffmpeg.7z -offmpeg-extract -y | Out-Null
-          $ff = Get-ChildItem -Recurse ffmpeg-extract -File | Where-Object { $_.Name -like "ffmpeg*" } | Select-Object -First 1
-          if (-not $ff) { throw "ffmpeg binary not found in static archive" }
+          Write-Host "Downloading ffmpeg (essentials build)..."
+          Invoke-WebRequest "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract -Force
+          $ff = Get-ChildItem -Recurse ffmpeg-extract -File -Filter "ffmpeg.exe" | Select-Object -First 1
+          if (-not $ff) { throw "ffmpeg.exe not found in essentials archive" }
           Copy-Item $ff.FullName "portable/bin/ffmpeg.exe" -Force
           $lic = Get-ChildItem -Recurse ffmpeg-extract -File | Where-Object { $_.Name -like "LICENSE*" -or $_.Name -like "COPYING*" } | Select-Object -First 1
           if ($lic) { Copy-Item $lic.FullName "portable/bin/FFMPEG-LICENSE.txt" }
           @"
-          FFmpeg static builds: https://johnvansickle.com/ffmpeg/ (GPLv3 build).
+          FFmpeg builds: https://www.gyan.dev/ffmpeg/builds/ (essentials, GPLv3).
           Source: https://ffmpeg.org/download.html — FFmpeg is licensed under the GPL;
           this bundle includes the license text (FFMPEG-LICENSE.txt) where provided
           by the build. GitHub CLI and Git are MIT/GPL-2.0 respectively; see each
