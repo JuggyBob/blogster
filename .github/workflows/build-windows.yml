@@ -151,15 +151,21 @@ jobs:
           Write-Host "Bundled tools:"
           Get-ChildItem -Recurse portable/bin -Filter *.exe | ForEach-Object { $_.FullName.Replace("$PWD\portable\", "") }
 
-      - name: Zip FULL bundle
+      - name: Archive FULL bundle (7-Zip LZMA2 Ultra)
         if: ${{ inputs.bundle_full }}
         shell: pwsh
         run: |
-          Compress-Archive -Path "portable\*" -DestinationPath "Blogster-Windows-FULL.zip"
-          $size = (Get-Item "Blogster-Windows-FULL.zip").Length / 1MB
-          Write-Host "Blogster-Windows-FULL.zip = $([math]::Round($size,1)) MB"
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip) { $sevenZip = "C:\Program Files\7-Zip\7z.exe" }
+          if (-not (Test-Path $sevenZip)) { throw "7-Zip not found on runner" }
+          $archive = "Blogster-Windows-FULL.7z"
+          if (Test-Path $archive) { Remove-Item $archive -Force }
+          & $sevenZip a -t7z -mx=9 -m0=lzma2:d=256m -mmt=on -y $archive "portable/*"
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip archive failed with exit code $LASTEXITCODE" }
+          $size = (Get-Item $archive).Length / 1MB
+          Write-Host "$archive = $([math]::Round($size,1)) MB (7-Zip LZMA2 Ultra)"
 
-      - name: Publish GitHub Release with FULL zip
+      - name: Publish GitHub Release with FULL archive
         if: ${{ inputs.bundle_full }}
         uses: softprops/action-gh-release@v2
         with:
@@ -168,7 +174,7 @@ jobs:
           body: |
             Fully portable Blogster bundle: Blogster.exe + bundled gh, git,
             ffmpeg, Piper TTS voice, and a fresh clone of the journal site
-            in `site-repo/`. Unzip anywhere, run Blogster.exe, sign in to
-            GitHub from the in-app prompt. Nothing installs, nothing writes
-            to %LOCALAPPDATA%.
-          files: Blogster-Windows-FULL.zip
+            in `site-repo/`. Extract anywhere (7-Zip LZMA2 Ultra archive),
+            run Blogster.exe, sign in to GitHub from the in-app prompt.
+            Nothing installs, nothing writes to %LOCALAPPDATA%.
+          files: Blogster-Windows-FULL.7z
