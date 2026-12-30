@@ -7,6 +7,39 @@
 /// The exact sentence always appended to the spoken script.
 pub const VIDEO_SUFFIX: &str = "For more information, check out this video's description";
 
+/// Hashtags always appended to the YouTube title.
+pub const YOUTUBE_TITLE_SUFFIX: &str = " #Shorts #fyp";
+/// YouTube title hard limit.
+pub const YOUTUBE_TITLE_MAX: usize = 100;
+
+/// YouTube video title: the blog title (truncated to fit) plus the
+/// always-on `#Shorts #fyp` suffix. Total never exceeds 100 chars.
+pub fn youtube_title(blog_title: &str) -> String {
+    let base = blog_title.trim();
+    let budget = YOUTUBE_TITLE_MAX.saturating_sub(YOUTUBE_TITLE_SUFFIX.len());
+    let truncated: String = if base.chars().count() > budget {
+        let cut: String = base.chars().take(budget.saturating_sub(1)).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        base.to_string()
+    };
+    format!("{truncated}{YOUTUBE_TITLE_SUFFIX}")
+}
+
+/// YouTube video description: X post text + blank line + article URL,
+/// with `#fyp` guaranteed present (appended on its own line if the
+/// post's own hashtags don't already include it).
+pub fn youtube_description(x_text: &str, blog_url: &str) -> String {
+    let mut desc = format!("{}\n\n{}", x_text.trim(), blog_url.trim());
+    let has_fyp = desc
+        .split_whitespace()
+        .any(|t| t.eq_ignore_ascii_case("#fyp"));
+    if !has_fyp {
+        desc.push_str("\n\n#Shorts #fyp");
+    }
+    desc
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WordTiming {
     pub word: String,
@@ -465,6 +498,22 @@ mod tests {
             "vertical frame"
         );
         assert_eq!(args.last().unwrap(), "short.mp4");
+    }
+
+    #[test]
+    fn youtube_title_and_description() {
+        assert_eq!(youtube_title("Hello World"), "Hello World #Shorts #fyp");
+        let long = youtube_title(&"x".repeat(200));
+        assert_eq!(long.chars().count(), 100);
+        assert!(long.ends_with(" #Shorts #fyp"));
+        let d = youtube_description("Desc text\n#rust", "https://example.com/a/");
+        assert!(d.contains("https://example.com/a/"));
+        assert!(d.ends_with("#Shorts #fyp"));
+        let d2 = youtube_description("Desc #fyp", "https://example.com/a/");
+        assert!(
+            !d2.contains("#Shorts #fyp"),
+            "no duplicate append when #fyp present: {d2}"
+        );
     }
 
     #[test]

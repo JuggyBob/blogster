@@ -35,6 +35,16 @@ pub struct Settings {
     /// Public base URL of the journal site (no trailing slash).
     #[serde(default = "default_site_url")]
     pub site_url: String,
+    /// Google Cloud OAuth Desktop client (for YouTube upload).
+    #[serde(default)]
+    pub youtube_client_id: String,
+    #[serde(default)]
+    pub youtube_client_secret: String,
+    /// OAuth refresh token obtained from the one-time browser consent.
+    /// Stored in this portable config file — treat the Blogster folder
+    /// as secret material.
+    #[serde(default)]
+    pub youtube_refresh_token: String,
 }
 
 fn default_site_url() -> String {
@@ -56,6 +66,9 @@ impl Default for Settings {
             edge_voice: "en-US-ChristopherNeural".into(),
             mascot_enabled: true,
             site_url: default_site_url(),
+            youtube_client_id: String::new(),
+            youtube_client_secret: String::new(),
+            youtube_refresh_token: String::new(),
         }
     }
 }
@@ -80,6 +93,11 @@ pub struct PostMeta {
     pub video_error: Option<String>,
     #[serde(default)]
     pub video_description: Option<String>,
+    /// Upload progress 0..=100 while `video_status == "uploading"`.
+    #[serde(default)]
+    pub video_progress: Option<u32>,
+    #[serde(default)]
+    pub youtube_video_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +257,8 @@ mod tests {
             video_path: None,
             video_error: None,
             video_description: None,
+            video_progress: None,
+            youtube_video_id: None,
         }
     }
 

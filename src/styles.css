@@ -310,6 +310,8 @@ body.sidebar-collapsed #sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
 .settings-group { border-top: 1px solid var(--line); margin-top: 1.6rem; padding-top: 1.2rem; }
 .settings-group h4 { font-size: 0.95rem; margin-bottom: 1rem; }
 .settings-note { margin-top: 1.2rem; color: var(--faint); font-size: 0.8rem; line-height: 1.5; }
+.yt-connect-row { display: flex; gap: 0.7rem; margin-top: 0.4rem; flex-wrap: wrap; }
+#btn-upload-yt { margin-top: 0.8rem; }
 
 /* ---------- Modal & toast ---------- */
 .modal-backdrop {

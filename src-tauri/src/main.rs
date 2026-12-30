@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 mod github;
+mod youtube;
 
 #[derive(Clone)]
 struct AppState {
@@ -502,6 +503,8 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
         video_path: existing.as_ref().and_then(|m| m.video_path.clone()),
         video_error: None,
         video_description: existing.as_ref().and_then(|m| m.video_description.clone()),
+        video_progress: existing.as_ref().and_then(|m| m.video_progress),
+        youtube_video_id: existing.as_ref().and_then(|m| m.youtube_video_id.clone()),
     };
     save_post_local(paths, &meta, &body).map_err(|e| e.to_string())?;
 
@@ -637,9 +640,17 @@ fn open_with_system(target: &str) {
         if std::path::Path::new(target).is_dir() {
             let _ = Command::new("explorer.exe").arg(target).spawn();
         } else {
-            let _ = Command::new("cmd")
-                .args(["/C", "start", "", target])
-                .spawn();
+            // rundll32 avoids cmd.exe splitting the URL on '&'
+            // (OAuth URLs have many query parameters).
+            if Command::new("rundll32")
+                .args(["url.dll,FileProtocolHandler", target])
+                .spawn()
+                .is_err()
+            {
+                let _ = Command::new("cmd")
+                    .args(["/C", "start", "", target])
+                    .spawn();
+            }
         }
     }
     #[cfg(target_os = "macos")]
@@ -927,7 +938,7 @@ fn generate_video_impl(paths: &PortablePaths, slug: &str) -> Result<(), String> 
                 settings.site_url.trim_end_matches('/'),
                 slug
             );
-            meta.video_description = Some(format!("{}\n\n{}", meta.x_text, blog_url));
+            meta.video_description = Some(youtube_description(&meta.x_text, &blog_url));
             save_post_local(
                 paths,
                 &meta,
@@ -961,6 +972,49 @@ fn generate_video_start(state: tauri::State<'_, AppState>, slug: String) -> Resu
     }
     std::thread::spawn(move || {
         let _ = generate_video_impl(&paths, &slug);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn youtube_connect(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let paths = state.paths.clone();
+    tauri::async_runtime::spawn_blocking(move || youtube::connect_youtube(&paths))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn youtube_disconnect(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    youtube::disconnect_youtube(&state.paths)
+}
+
+/// Starts the YouTube upload on a background thread; poll
+/// `list_posts_cmd` for status/progress changes.
+#[tauri::command]
+fn youtube_upload_start(state: tauri::State<'_, AppState>, slug: String) -> Result<(), String> {
+    let paths = state.paths.clone();
+    match load_post_meta(&paths, &slug) {
+        Some(m) if m.video_status == "uploading" => {
+            return Err("An upload is already in progress for this post.".into());
+        }
+        Some(m) if m.video_status == "pending" => {
+            return Err("The video is still rendering — wait for it to finish first.".into());
+        }
+        Some(_) => {}
+        None => return Err("Post not found.".into()),
+    }
+    std::thread::spawn(move || {
+        if let Err(e) = youtube::upload_video(&paths, &slug) {
+            if let Some(mut meta) = load_post_meta(&paths, &slug) {
+                if meta.video_status != "failed" {
+                    meta.video_status = "failed".into();
+                    meta.video_error = Some(format!("Upload: {e}"));
+                    let body = load_post_body(&paths, &slug).unwrap_or_default();
+                    let _ = save_post_local(&paths, &meta, &body);
+                }
+            }
+        }
     });
     Ok(())
 }
@@ -1011,6 +1065,9 @@ fn main() {
             copy_text,
             prepare_x_handoff,
             generate_video_start,
+            youtube_connect,
+            youtube_disconnect,
+            youtube_upload_start,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Blogster");

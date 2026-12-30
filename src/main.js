@@ -461,6 +461,11 @@ function fillSettingsForm() {
   $('#set-tts-voice').value = settings.tts_voice || '';
   $('#set-edge-voice').value = settings.edge_voice || '';
   $('#set-python').value = settings.python_path || 'python';
+  $('#set-yt-client-id').value = settings.youtube_client_id || '';
+  $('#set-yt-client-secret').value = settings.youtube_client_secret || '';
+  $('#yt-status').textContent = settings.youtube_refresh_token
+    ? 'Connected — uploads enabled.'
+    : 'Not connected.';
   $$('.accent-swatch').forEach((b) => b.classList.toggle('is-active', b.dataset.color === settings.accent));
 }
 
@@ -590,11 +595,38 @@ async function openPreview(slug) {
   }
   $('#preview-body').innerHTML = renderMarkdown(body, (s) => resolverMap[s] || s);
   const vs = $('#preview-video');
-  vs.textContent =
-    meta.video_status === 'pending' ? '🎬 Short is rendering in the background (temp/' + slug + '/short.mp4)…'
-    : meta.video_status === 'done' ? `🎬 Short ready: ${meta.video_path || ''}`
-    : meta.video_status === 'failed' ? `🎬 Video failed: ${meta.video_error || 'unknown error'}`
-    : '';
+  const upBtn = $('#btn-upload-yt');
+  upBtn.hidden = true;
+  upBtn.onclick = null;
+  if (meta.video_status === 'pending') {
+    vs.textContent = '🎬 Short is rendering in the background (temp/' + slug + '/short.mp4)…';
+  } else if (meta.video_status === 'uploading') {
+    vs.textContent = `🎬 Uploading to YouTube… ${meta.video_progress ?? 0}%`;
+  } else if (meta.video_status === 'uploaded') {
+    vs.textContent = `🎬 Uploaded: https://youtu.be/${meta.youtube_video_id || ''}`;
+  } else if (meta.video_status === 'done' || (meta.video_status === 'failed' && meta.video_path)) {
+    vs.textContent =
+      meta.video_status === 'done'
+        ? `🎬 Short ready: ${meta.video_path || ''}`
+        : `🎬 Last attempt failed: ${meta.video_error || 'unknown error'}`;
+    upBtn.hidden = false;
+    upBtn.textContent = meta.video_status === 'done' ? 'Upload to YouTube' : 'Retry upload';
+    upBtn.onclick = async () => {
+      upBtn.disabled = true;
+      try {
+        await invoke('youtube_upload_start', { slug });
+        toast('🎬 Upload started — progress shows here and in the sidebar.');
+        startVideoPoll(slug);
+      } catch (e) {
+        toast(String(e), true);
+        upBtn.disabled = false;
+      }
+    };
+  } else if (meta.video_status === 'failed') {
+    vs.textContent = `🎬 Video failed: ${meta.video_error || 'unknown error'}`;
+  } else {
+    vs.textContent = '';
+  }
   $('#btn-delete').onclick = () => {
     $('#confirm-text').textContent = `“${meta.title}” will be removed from the website repo and from local data/. Nothing is deleted on X or YouTube.`;
     $('#confirm-modal').hidden = false;
@@ -719,9 +751,16 @@ function startVideoPoll(slug) {
       fillTagFilter();
       renderPostList();
       const me = fresh.find((p) => p.slug === slug);
-      if (!me || me.video_status === 'done') {
+      if (me && currentSlug === slug && $('#screen-preview').classList.contains('active')) {
+        openPreview(slug);
+      }
+      if (!me || me.video_status === 'done' || me.video_status === 'uploaded') {
         clearInterval(videoPollTimer);
-        if (me) toast(`🎬 Short ready for “${me.title}” — file is in temp/${slug}/short.mp4 (description was saved with the post).`);
+        if (me && me.video_status === 'uploaded') {
+          toast(`🎬 Uploaded! https://youtu.be/${me.youtube_video_id || ''}`);
+        } else if (me) {
+          toast(`🎬 Short ready for “${me.title}” — file is in temp/${slug}/short.mp4 (description was saved with the post).`);
+        }
       } else if (me.video_status === 'failed') {
         clearInterval(videoPollTimer);
         toast(`🎬 Video failed for “${me.title}”:\n${me.video_error || 'unknown error'}`, true);
@@ -891,6 +930,8 @@ async function init() {
     settings.tts_voice = $('#set-tts-voice').value;
     settings.edge_voice = $('#set-edge-voice').value;
     settings.python_path = $('#set-python').value;
+    settings.youtube_client_id = $('#set-yt-client-id').value.trim();
+    settings.youtube_client_secret = $('#set-yt-client-secret').value.trim();
     try {
       await invoke('save_settings_cmd', { settings });
       applySettings();
@@ -914,6 +955,40 @@ async function init() {
       currentSlug = null;
       showScreen('home');
       renderPostList();
+    } catch (e) {
+      toast(String(e), true);
+    }
+  });
+
+  // YouTube connect/disconnect
+  $('#btn-yt-connect').addEventListener('click', async () => {
+    // Save the client credentials first so the backend can use them.
+    settings.youtube_client_id = $('#set-yt-client-id').value.trim();
+    settings.youtube_client_secret = $('#set-yt-client-secret').value.trim();
+    try {
+      await invoke('save_settings_cmd', { settings });
+    } catch (e) {
+      toast(String(e), true);
+      return;
+    }
+    const st = $('#yt-status');
+    st.textContent = 'Opening Google sign-in in your browser…';
+    try {
+      const channel = await invoke('youtube_connect');
+      settings.youtube_refresh_token = 'connected';
+      st.textContent = `Connected to: ${channel}`;
+      toast(`YouTube connected: ${channel}`);
+    } catch (e) {
+      st.textContent = String(e);
+      toast(String(e), true);
+    }
+  });
+  $('#btn-yt-disconnect').addEventListener('click', async () => {
+    try {
+      await invoke('youtube_disconnect');
+      settings.youtube_refresh_token = '';
+      $('#yt-status').textContent = 'Not connected.';
+      toast('YouTube disconnected (refresh token removed from local settings).');
     } catch (e) {
       toast(String(e), true);
     }

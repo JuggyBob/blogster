@@ -153,6 +153,7 @@
           <div id="preview-gallery" class="preview-gallery"></div>
           <div id="preview-body" class="post-prose"></div>
           <p id="preview-video" class="video-status"></p>
+          <button id="btn-upload-yt" class="btn btn--accent" hidden>Upload to YouTube</button>
         </article>
       </section>
     </main>
@@ -202,6 +203,23 @@
         <label class="field"><span>Piper voice (.onnx)</span><input id="set-tts-voice" type="text" placeholder="bin/piper/voices/voice.onnx" /></label>
         <label class="field"><span>Edge voice</span><input id="set-edge-voice" type="text" placeholder="en-US-ChristopherNeural" /></label>
         <label class="field"><span>Python executable</span><input id="set-python" type="text" placeholder="python" /></label>
+      </div>
+
+      <div class="settings-group">
+        <h4>YouTube upload</h4>
+        <label class="field"><span>Google OAuth client ID</span><input id="set-yt-client-id" type="text" placeholder="xxxx.apps.googleusercontent.com" /></label>
+        <label class="field"><span>Google OAuth client secret</span><input id="set-yt-client-secret" type="password" placeholder="GOCSPX-…" /></label>
+        <div class="yt-connect-row">
+          <button type="button" id="btn-yt-connect" class="btn btn--accent">Connect YouTube</button>
+          <button type="button" id="btn-yt-disconnect" class="btn btn--ghost">Disconnect</button>
+        </div>
+        <p id="yt-status" class="settings-note">Not connected.</p>
+        <p class="settings-note">
+          One-time setup: Google Cloud Console → enable YouTube Data API v3 →
+          Credentials → OAuth client ID (type: <b>Desktop app</b>) → paste ID/secret
+          here, Save, then Connect. The refresh token is stored in
+          <code>settings/config.json</code> beside Blogster.exe — treat that folder as secret.
+        </p>
       </div>
 
       <button id="btn-save-settings" class="btn btn--accent">Save settings</button>
