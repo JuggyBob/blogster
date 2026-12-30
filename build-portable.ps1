@@ -12,8 +12,12 @@ Set-Location $PSScriptRoot
 Write-Host "Building Blogster (release)..." -ForegroundColor Cyan
 cargo tauri build
 
-$exe = "src-tauri\target\release\blogster.exe"
-if (-not (Test-Path $exe)) { throw "Build output not found: $exe" }
+$exe = Get-ChildItem -Path "target\release\blogster.exe", "src-tauri\target\release\blogster.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $exe) {
+    $exe = Get-ChildItem -Recurse -Filter "blogster.exe" -Path "target", "src-tauri\target" -ErrorAction SilentlyContinue | Select-Object -First 1
+}
+if (-not $exe) { throw "Build output blogster.exe not found in target directories" }
+$exe = $exe.FullName
 
 $out = "portable"
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }

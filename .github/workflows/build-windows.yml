@@ -44,7 +44,12 @@ jobs:
           New-Item -ItemType Directory -Force "$out/settings" | Out-Null
           New-Item -ItemType Directory -Force "$out/data" | Out-Null
           New-Item -ItemType Directory -Force "$out/temp" | Out-Null
-          Copy-Item "src-tauri/target/release/blogster.exe" "$out/Blogster.exe"
+          $exe = Get-ChildItem -Path "target/release/blogster.exe", "src-tauri/target/release/blogster.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) {
+            $exe = Get-ChildItem -Recurse -Filter "blogster.exe" -Path "target", "src-tauri/target" -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $exe) { throw "blogster.exe not found in target directories" }
+          Copy-Item $exe.FullName "$out/Blogster.exe"
           Copy-Item "bin/README.md" "$out/bin/README.md" -ErrorAction SilentlyContinue
           Copy-Item "assets/mascot/README.md" "$out/assets/mascot/README.md" -ErrorAction SilentlyContinue
           Get-ChildItem -Recurse $out | Select-Object FullName
