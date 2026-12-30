@@ -1,6 +1,6 @@
 [package]
 name = "blogster"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Blogster — portable Tauri shell for the JuggyBob Journal"
@@ -11,6 +11,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 arboard = "3"
 base64 = "0.22"
+reqwest = { version = "0.12", features = ["blocking", "rustls-tls", "json"] }
 blogster-core = { path = "../crates/core" }
 
 [build-dependencies]

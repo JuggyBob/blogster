@@ -61,7 +61,84 @@ pub fn file_extension(filename: &str) -> String {
         .unwrap_or_default()
 }
 
-/// git arguments (run inside the site repo).
+/// Parse `owner/repo` from a GitHub remote URL (HTTPS or SSH forms).
+pub fn parse_github_remote_url(url: &str) -> Option<(String, String)> {
+    let u = url.trim();
+    let rest = u
+        .strip_prefix("https://github.com/")
+        .or_else(|| u.strip_prefix("http://github.com/"))
+        .or_else(|| u.strip_prefix("git@github.com:"))
+        .or_else(|| u.strip_prefix("ssh://git@github.com/"))?;
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let (owner, repo) = rest.split_once('/')?;
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
+}
+
+/// Extract the `origin` remote URL from `.git/config` text.
+pub fn parse_github_remote_from_config(config_text: &str) -> Option<(String, String)> {
+    let mut in_origin = false;
+    for line in config_text.lines() {
+        let t = line.trim();
+        if t.starts_with("[remote ") {
+            in_origin = t.contains("\"origin\"");
+            continue;
+        }
+        if t.starts_with('[') {
+            in_origin = false;
+            continue;
+        }
+        if in_origin {
+            if let Some((k, v)) = t.split_once('=') {
+                if k.trim() == "url" {
+                    return parse_github_remote_url(v.trim());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Current branch name from `.git/HEAD` content ("ref: refs/heads/main").
+pub fn parse_head_branch(head_text: &str) -> String {
+    let t = head_text.trim();
+    if let Some(rest) = t.strip_prefix("ref: refs/heads/") {
+        rest.trim().to_string()
+    } else {
+        "main".to_string()
+    }
+}
+
+/// JSON body for POST /git/blobs (base64 content, works for text too).
+pub fn blob_payload(content: &[u8]) -> serde_json::Value {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    serde_json::json!({
+        "content": B64.encode(content),
+        "encoding": "base64",
+    })
+}
+
+/// JSON body for POST /git/trees. `entries` are (path, sha) where a
+/// `None` sha deletes the path from the tree.
+pub fn tree_payload(base_tree: &str, entries: &[(String, Option<String>)]) -> serde_json::Value {
+    let tree: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|(path, sha)| match sha {
+            Some(s) => serde_json::json!({
+                "path": path, "mode": "100644", "type": "blob", "sha": s,
+            }),
+            None => serde_json::json!({
+                "path": path, "mode": "100644", "type": "blob", "sha": serde_json::Value::Null,
+            }),
+        })
+        .collect();
+    serde_json::json!({ "base_tree": base_tree, "tree": tree })
+}
+
+/// git arguments (kept for tooling/tests; publishing uses the API).
 pub fn git_add_args() -> Vec<String> {
     vec!["add".into(), "-A".into()]
 }
@@ -173,6 +250,43 @@ mod tests {
         let d = parse_duration_seconds(s).unwrap();
         assert!((d - 83.45).abs() < 0.001);
         assert_eq!(parse_duration_seconds("no duration here"), None);
+    }
+
+    #[test]
+    fn github_remote_parsing() {
+        assert_eq!(
+            parse_github_remote_url("https://github.com/JuggyBob/juggybob.github.io.git"),
+            Some(("JuggyBob".into(), "juggybob.github.io".into()))
+        );
+        assert_eq!(
+            parse_github_remote_url("git@github.com:JuggyBob/blogster.git"),
+            Some(("JuggyBob".into(), "blogster".into()))
+        );
+        assert_eq!(parse_github_remote_url("https://example.com/a/b"), None);
+        let cfg = "[remote \"origin\"]\n\turl = https://github.com/JuggyBob/juggybob.github.io.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n";
+        assert_eq!(
+            parse_github_remote_from_config(cfg),
+            Some(("JuggyBob".into(), "juggybob.github.io".into()))
+        );
+        assert_eq!(parse_head_branch("ref: refs/heads/main\n"), "main");
+        assert_eq!(parse_head_branch("ref: refs/heads/dev-x"), "dev-x");
+    }
+
+    #[test]
+    fn blob_and_tree_payloads() {
+        let b = blob_payload(b"hello");
+        assert_eq!(b["content"], "aGVsbG8=");
+        assert_eq!(b["encoding"], "base64");
+        let t = tree_payload(
+            "abc123",
+            &[
+                ("src/x.md".into(), Some("deadbeef".into())),
+                ("old.webp".into(), None),
+            ],
+        );
+        assert_eq!(t["base_tree"], "abc123");
+        assert_eq!(t["tree"][0]["sha"], "deadbeef");
+        assert!(t["tree"][1]["sha"].is_null());
     }
 
     #[test]

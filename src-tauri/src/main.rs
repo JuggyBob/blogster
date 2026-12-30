@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+mod github;
+
 #[derive(Clone)]
 struct AppState {
     paths: PortablePaths,
@@ -320,59 +322,41 @@ fn convert_to_webp(paths: &PortablePaths, input: &Path, output: &Path) -> Result
     Ok(())
 }
 
-fn git_commit_push(
+fn collect_files_recursive(dir: &Path, rel_base: &str, out: &mut Vec<String>) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let rel = format!("{rel_base}/{name}");
+            if p.is_dir() {
+                collect_files_recursive(&p, &rel, out);
+            } else {
+                out.push(rel);
+            }
+        }
+    }
+}
+
+/// Commit file upserts/deletions to the site repo via the GitHub
+/// Git Data API (no git binary needed). Local files are already
+/// written; failures become warnings, not lost posts.
+fn commit_changes(
     paths: &PortablePaths,
-    repo: &Path,
+    site_repo: &Path,
     message: &str,
+    upserts: &[(String, PathBuf)],
+    deletions: &[String],
     warnings: &mut Vec<String>,
 ) -> (bool, bool) {
-    let git = tool_path(paths, "git");
-    let run = |args: &[String]| run_output(&git, args, Some(repo));
-    match run(&git_add_args()) {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => {
-            warnings.push(format!("git add failed: {}", tail_text(&combined(&o), 400)));
-            return (false, false);
-        }
+    match github::commit_via_api(paths, site_repo, message, upserts, deletions) {
+        Ok(()) => (true, true),
         Err(e) => {
-            warnings.push(e);
-            return (false, false);
-        }
-    }
-    let dirty = match run(&git_status_porcelain_args()) {
-        Ok(o) => !combined(&o).trim().is_empty(),
-        Err(_) => true,
-    };
-    if !dirty {
-        warnings.push("Nothing new to commit in the site repo.".into());
-        return (false, false);
-    }
-    match run(&git_commit_args(message)) {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => {
-            warnings.push(format!(
-                "git commit failed: {}",
-                tail_text(&combined(&o), 400)
-            ));
-            return (false, false);
-        }
-        Err(e) => {
-            warnings.push(e);
-            return (false, false);
-        }
-    }
-    match run(&git_push_args()) {
-        Ok(o) if o.status.success() => (true, true),
-        Ok(o) => {
-            warnings.push(format!(
-                "Committed locally but push failed (check `gh auth status` / network): {}",
-                tail_text(&combined(&o), 500)
-            ));
-            (true, false)
-        }
-        Err(e) => {
-            warnings.push(e);
-            (true, false)
+            warnings.push(format!("Saved locally, but the GitHub commit failed: {e}"));
+            (false, false)
         }
     }
 }
@@ -428,7 +412,13 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
 
     // 2) WebP conversions into the site repo.
     let img_dir = site_repo.join("public/img/announcements").join(&slug);
+    let mut existing_img_files: Vec<String> = Vec::new();
     if img_dir.exists() {
+        collect_files_recursive(
+            &img_dir,
+            &format!("public/img/announcements/{slug}"),
+            &mut existing_img_files,
+        );
         let _ = std::fs::remove_dir_all(&img_dir);
     }
     std::fs::create_dir_all(&img_dir).map_err(|e| e.to_string())?;
@@ -519,13 +509,44 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
     remember_tags(&mut settings2, &tags);
     let _ = save_settings(paths, &settings2);
 
-    // 5) Commit + push (best effort; local publish already succeeded).
+    // 5) Commit via the GitHub API (best effort; local publish succeeded).
     let mut warnings = Vec::new();
+    let mut upserts: Vec<(String, PathBuf)> = vec![(
+        format!("src/content/announcements/{slug}.md"),
+        site_file.clone(),
+    )];
+    let mut new_img_names: Vec<String> = Vec::new();
+    for (i, _) in hero_webp.iter().enumerate() {
+        let name = format!("hero-{}.webp", i + 1);
+        upserts.push((
+            format!("public/img/announcements/{slug}/{name}"),
+            img_dir.join(&name),
+        ));
+        new_img_names.push(name);
+    }
+    for i in 0..payload.inline_files.len() {
+        let name = format!("inline-{}.webp", i + 1);
+        upserts.push((
+            format!("public/img/announcements/{slug}/{name}"),
+            img_dir.join(&name),
+        ));
+        new_img_names.push(name);
+    }
+    let deletions: Vec<String> = existing_img_files
+        .iter()
+        .filter(|p| {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            !new_img_names.iter().any(|n| n == base)
+        })
+        .cloned()
+        .collect();
     let (committed, pushed) = if site_repo.join(".git").exists() {
-        git_commit_push(
+        commit_changes(
             paths,
             &site_repo,
             &format!("Journal: {}", meta.title),
+            &upserts,
+            &deletions,
             &mut warnings,
         )
     } else {
@@ -574,16 +595,24 @@ fn delete_post_cmd(
         std::fs::remove_file(&md_file).map_err(|e| e.to_string())?;
     }
     let img_dir = site_repo.join("public/img/announcements").join(&slug);
+    let mut deletions: Vec<String> = vec![format!("src/content/announcements/{slug}.md")];
     if img_dir.exists() {
+        collect_files_recursive(
+            &img_dir,
+            &format!("public/img/announcements/{slug}"),
+            &mut deletions,
+        );
         std::fs::remove_dir_all(&img_dir).map_err(|e| e.to_string())?;
     }
     let removed_local = delete_post_local(paths, &slug);
 
     let (committed, pushed) = if site_repo.join(".git").exists() {
-        git_commit_push(
+        commit_changes(
             paths,
             &site_repo,
             &format!("Journal: remove {slug}"),
+            &[],
+            &deletions,
             &mut warnings,
         )
     } else {
