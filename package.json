@@ -1,7 +1,7 @@
 {
   "name": "blogster",
   "private": true,
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Blogster — portable Tauri announcements publisher for the JuggyBob Journal",
   "scripts": {
     "tauri": "tauri"

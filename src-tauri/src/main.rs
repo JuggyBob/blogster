@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 // Blogster — portable Tauri shell.
 // All state lives beside the executable (see PortablePaths in
 // blogster-core). Nothing is written to %LOCALAPPDATA%/%APPDATA%:
@@ -18,9 +19,33 @@ use std::process::{Command, Stdio};
 mod github;
 mod youtube;
 
+#[derive(Clone, Default)]
+struct GhLoginState {
+    /// "idle" | "running" | "done" | "failed"
+    phase: String,
+    code: String,
+    url: String,
+    message: String,
+}
+
 #[derive(Clone)]
 struct AppState {
     paths: PortablePaths,
+    gh_login: std::sync::Arc<std::sync::Mutex<GhLoginState>>,
+}
+
+/// Hide console windows of spawned CLI tools when the parent is a GUI
+/// app (CREATE_NO_WINDOW) so gh/ffmpeg/piper never flash a console.
+fn no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
 }
 
 fn path_str(p: &Path) -> String {
@@ -41,6 +66,7 @@ fn run_output(
     cwd: Option<&Path>,
 ) -> Result<std::process::Output, String> {
     let mut cmd = Command::new(program);
+    no_window(&mut cmd);
     cmd.args(args);
     // Portable-first PATH: put the bundled bin/ ahead of the system
     // PATH so bundled git can find bundled gh (credential helper),
@@ -86,6 +112,11 @@ fn bootstrap(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, Str
     let paths = &state.paths;
     paths.ensure_dirs().map_err(|e| e.to_string())?;
     let settings = load_settings(paths);
+    // First run: persist defaults so settings/config.json exists (and
+    // later saves have something to overwrite) from the very start.
+    if !paths.config_path().exists() {
+        let _ = save_settings(paths, &settings);
+    }
     let posts = list_posts(paths);
     let gh = gh_status(paths);
     Ok(serde_json::json!({
@@ -122,36 +153,173 @@ fn gh_status(paths: &PortablePaths) -> serde_json::Value {
     }
 }
 
+fn find_device_code(line: &str) -> Option<String> {
+    for tok in line.split_whitespace() {
+        let t = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        let b = t.as_bytes();
+        if b.len() == 9
+            && b[4] == b'-'
+            && t.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
+        {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+fn find_device_url(line: &str) -> Option<String> {
+    let i = line.find("https://github.com/login/device")?;
+    line[i..]
+        .split_whitespace()
+        .next()
+        .map(|s| s.trim_end_matches(['.', ',']).to_string())
+}
+
+/// Start `gh auth login --web` in the background (returns immediately).
+/// The frontend polls `gh_login_poll`: when gh prints the one-time
+/// code we copy it to the clipboard and open the device page in the
+/// user's default browser ourselves — no TTY/interactive prompt, no
+/// console window, and the code only lands on the clipboard once it
+/// actually exists.
 #[tauri::command]
 async fn gh_login(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let paths = state.paths.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let gh = tool_path(&paths, "gh");
-        let out = run_output(
-            &gh,
-            &[
-                "auth".into(),
-                "login".into(),
-                "--hostname".into(),
-                "github.com".into(),
-                "--git-protocol".into(),
-                "https".into(),
-                "--web".into(),
-            ],
-            None,
-        )?;
-        let text = combined(&out);
-        if out.status.success() {
-            Ok(format!("{text}\nGitHub CLI is now authenticated."))
-        } else {
-            Err(format!(
-                "GitHub login did not complete:\n{}",
-                tail_text(&text, 1200)
-            ))
+    {
+        let st = state.gh_login.lock().unwrap();
+        if st.phase == "running" {
+            return Ok("already-running".to_string());
         }
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    }
+    {
+        let mut st = state.gh_login.lock().unwrap();
+        *st = GhLoginState {
+            phase: "running".to_string(),
+            ..Default::default()
+        };
+    }
+    let paths = state.paths.clone();
+    let shared = state.gh_login.clone();
+    std::thread::spawn(move || {
+        let set_state = |phase: &str, code: &str, url: &str, message: String| {
+            let mut st = shared.lock().unwrap();
+            st.phase = phase.to_string();
+            if !code.is_empty() {
+                st.code = code.to_string();
+            }
+            if !url.is_empty() {
+                st.url = url.to_string();
+            }
+            st.message = message;
+        };
+        let gh = tool_path(&paths, "gh");
+        let mut cmd = Command::new(&gh);
+        no_window(&mut cmd);
+        cmd.args([
+            "auth",
+            "login",
+            "--hostname",
+            "github.com",
+            "--git-protocol",
+            "https",
+            "--web",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let bin = dir.join("bin");
+                let sep = if cfg!(windows) { ";" } else { ":" };
+                let old = std::env::var("PATH").unwrap_or_default();
+                cmd.env("PATH", format!("{}{bin}{sep}{old}", "", bin = bin.display()));
+            }
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                set_state("failed", "", "", format!("Could not start gh: {e}"));
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        for stream in [
+            child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+            child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let reader = BufReader::new(stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    let _ = tx.send(line);
+                }
+            });
+        }
+        drop(tx);
+        let mut all = String::new();
+        let mut opened = false;
+        let mut code = String::new();
+        let mut url = String::new();
+        for line in &rx {
+            all.push_str(&line);
+            all.push('\n');
+            if url.is_empty() {
+                if let Some(u) = find_device_url(&line) {
+                    url = u;
+                    set_state("running", &code, &url, String::new());
+                }
+            }
+            if code.is_empty() {
+                if let Some(c) = find_device_code(&line) {
+                    code = c;
+                    set_state("running", &code, &url, String::new());
+                    if !opened {
+                        opened = true;
+                        // Copy the (just-issued) code and open the
+                        // device page in the default browser.
+                        if let Ok(mut clip) = arboard::Clipboard::new() {
+                            let _ = clip.set_text(code.clone());
+                        }
+                        open_with_system(if url.is_empty() {
+                            "https://github.com/login/device"
+                        } else {
+                            &url
+                        });
+                    }
+                }
+            }
+        }
+        match child.wait() {
+            Ok(status) if status.success() => {
+                set_state("done", &code, &url, "GitHub CLI is now authenticated.".to_string())
+            }
+            Ok(status) => set_state(
+                "failed",
+                &code,
+                &url,
+                format!(
+                    "GitHub login did not complete (exit {status}):\n{}",
+                    tail_text(&all, 1200)
+                ),
+            ),
+            Err(e) => set_state("failed", &code, &url, format!("gh login failed: {e}")),
+        }
+    });
+    Ok("started".to_string())
+}
+
+#[tauri::command]
+fn gh_login_poll(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let st = state.gh_login.lock().unwrap();
+    Ok(serde_json::json!({
+        "phase": if st.phase.is_empty() { "idle" } else { &st.phase },
+        "code": st.code,
+        "url": st.url,
+        "message": st.message,
+    }))
 }
 
 #[tauri::command]
@@ -264,6 +432,7 @@ fn resolve_site_repo(paths: &PortablePaths, settings: &Settings) -> PathBuf {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 #[allow(dead_code)] // kept for diagnostics / future use
 struct StagedFile {
     path: String,
@@ -271,6 +440,7 @@ struct StagedFile {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 #[allow(dead_code)] // `name` kept for diagnostics / future use
 struct InlineFile {
     token: String,
@@ -284,6 +454,7 @@ struct InlineFile {
 /// or converted for videos, and they never reach the X handoff or
 /// the Shorts renderer, which use hero images only).
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct HeroMedia {
     kind: String,
     #[serde(default)]
@@ -303,6 +474,7 @@ struct HeroMedia {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PublishPayload {
     mode: String, // "create" | "update"
     current_slug: Option<String>,
@@ -895,7 +1067,9 @@ fn run_tts(
             errors.push(format!("Piper voice not found: {}", voice.display()));
             return None;
         }
-        let mut child = match Command::new(&piper_bin)
+        let mut piper_cmd = Command::new(&piper_bin);
+        no_window(&mut piper_cmd);
+        let mut child = match piper_cmd
             .args([
                 "--model",
                 &path_str(&voice),
@@ -1169,7 +1343,10 @@ fn main() {
     let paths_for_setup = paths.clone();
 
     tauri::Builder::default()
-        .manage(AppState { paths })
+        .manage(AppState {
+            paths,
+            gh_login: std::sync::Arc::new(std::sync::Mutex::new(GhLoginState::default())),
+        })
         .setup(move |app| {
             // (window creation below)
             let window = tauri::WebviewWindowBuilder::new(
@@ -1189,6 +1366,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             gh_login,
+            gh_login_poll,
             load_settings_cmd,
             save_settings_cmd,
             list_posts_cmd,

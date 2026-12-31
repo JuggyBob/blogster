@@ -40,6 +40,7 @@ let heroes = []; // image: {kind:'image',path,name,alt,caption,previewUrl}
                  // video: {kind:'youtube',videoId,url,title,alt,caption,previewUrl}
 let inlineFiles = new Map(); // token -> {path,name}
 let ytTitles = {}; // videoId -> title (chip + embed labels)
+let ghAuthed = false;
 const ytFetching = new Set();
 const ytThumbUrl = (id) => `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
 const ytWatchUrl = (id) => `https://www.youtube.com/watch?v=${id}`;
@@ -311,42 +312,111 @@ function applyMd(kind) {
   const s = ta.selectionStart ?? ta.value.length;
   const e = ta.selectionEnd ?? ta.value.length;
   const sel = ta.value.slice(s, e);
+  const isWrapped = (o, c) =>
+    sel.length >= o.length + c.length && sel.startsWith(o) && sel.endsWith(c);
+  // Block operations (h2/list/quote) span whole touched lines.
+  const blockStart = ta.value.lastIndexOf('\n', Math.max(0, s - 1)) + 1;
+  const nlAfter = ta.value.indexOf('\n', e);
+  const blockEnd = nlAfter === -1 ? ta.value.length : nlAfter;
+  const block = ta.value.slice(blockStart, blockEnd);
   let rep = sel;
-  let cursorOffset = 0;
-  const lineStart = ta.value.lastIndexOf('\n', Math.max(0, s - 1)) + 1;
-  const lineEndIdx = ta.value.indexOf('\n', s);
-  const lineEnd = lineEndIdx === -1 ? ta.value.length : lineEndIdx;
-  const line = ta.value.slice(lineStart, lineEnd);
+  let from = s;
+  let to = e;
   switch (kind) {
-    case 'bold': rep = `**${sel || 'bold text'}**`; break;
-    case 'italic': rep = `*${sel || 'italic text'}*`; break;
-    case 'inlinecode': rep = `\`${sel || 'code'}\``; break;
+    case 'bold': {
+      if (!sel) rep = '**bold text**';
+      else if (isWrapped('***', '***')) rep = `*${sel.slice(3, -3)}*`;
+      else if (isWrapped('**_', '_**')) rep = `_${sel.slice(3, -3)}_`;
+      else if (isWrapped('_**', '**_')) rep = `_${sel.slice(3, -3)}_`;
+      else if (isWrapped('**', '**')) rep = sel.slice(2, -2);
+      else rep = `**${sel}**`;
+      break;
+    }
+    case 'italic': {
+      if (!sel) rep = '*italic text*';
+      else if (isWrapped('***', '***')) rep = `**${sel.slice(3, -3)}**`;
+      else if (isWrapped('**_', '_**')) rep = `**${sel.slice(3, -3)}**`;
+      else if (isWrapped('_**', '**_')) rep = `**${sel.slice(3, -3)}**`;
+      else if (isWrapped('*', '*') && !sel.startsWith('**')) rep = sel.slice(1, -1);
+      else if (isWrapped('_', '_') && !sel.startsWith('__')) rep = sel.slice(1, -1);
+      else rep = `*${sel}*`;
+      break;
+    }
+    case 'inlinecode': {
+      if (!sel) rep = '`code`';
+      else if (isWrapped('`', '`') && !sel.startsWith('``')) rep = sel.slice(1, -1);
+      else rep = `\`${sel}\``;
+      break;
+    }
     case 'link': {
-      const url = prompt('Link URL:', 'https://') || 'https://';
-      rep = `[${sel || 'link text'}](${url})`;
+      const lm = sel.match(/^\[([^\]]*)\]\(([^)]+)\)$/);
+      if (lm) rep = lm[1];
+      else {
+        const url = prompt('Link URL:', /^https?:/.test(sel) ? sel : 'https://') || 'https://';
+        rep = `[${sel || 'link text'}](${url})`;
+      }
       break;
     }
-    case 'h2':
-      rep = line.replace(/^#{1,6}\s+/, '');
-      ta.setRangeText('', lineStart, lineEnd, 'start');
-      rep = `## ${rep}`;
-      cursorOffset = 0;
+    case 'h2': {
+      const nl = block.indexOf('\n');
+      const first = nl === -1 ? block : block.slice(0, nl);
+      const rest = nl === -1 ? '' : block.slice(nl);
+      rep = (/^##\s/.test(first) ? first.replace(/^#{1,6}\s+/, '') : `## ${first.replace(/^#{1,6}\s+/, '')}`) + rest;
+      from = blockStart;
+      to = blockEnd;
       break;
-    case 'ul':
-    case 'ol':
+    }
+    case 'ul': {
+      const lines = block.split('\n');
+      const isUl = (l) => /^\s*[-*]\s+/.test(l);
+      rep = lines.every(isUl)
+        ? lines.map((l) => l.replace(/^(\s*)[-*]\s+/, '$1')).join('\n')
+        : lines.map((l) => (isUl(l) ? l : l.replace(/^(\s*)/, '$1- '))).join('\n');
+      from = blockStart;
+      to = blockEnd;
+      break;
+    }
+    case 'ol': {
+      const lines = block.split('\n');
+      const isOl = (l) => /^\s*\d+\.\s+/.test(l);
+      if (lines.every(isOl)) {
+        rep = lines.map((l) => l.replace(/^(\s*)\d+\.\s+/, '$1')).join('\n');
+      } else {
+        let n = 1;
+        rep = lines
+          .map((l) => {
+            const indent = (l.match(/^\s*/) || [''])[0];
+            const content = l.replace(/^\s*(?:[-*]|\d+\.)\s+/, '');
+            return `${indent}${n++}. ${content}`;
+          })
+          .join('\n');
+      }
+      from = blockStart;
+      to = blockEnd;
+      break;
+    }
     case 'quote': {
-      const prefix = kind === 'quote' ? '> ' : kind === 'ul' ? '- ' : '1. ';
-      rep = sel.split('\n').map((l, i) => prefix + (kind === 'ol' ? l.replace(/^\d+\.\s+/, '') : l)).join('\n');
+      const lines = block.split('\n');
+      const isQ = (l) => /^\s*>\s?/.test(l);
+      rep = lines.every(isQ)
+        ? lines.map((l) => l.replace(/^(\s*)>\s?/, '$1')).join('\n')
+        : lines.map((l) => (isQ(l) ? l : l.replace(/^(\s*)/, '$1> '))).join('\n');
+      from = blockStart;
+      to = blockEnd;
       break;
     }
-    case 'code': rep = `\n\`\`\`\n${sel || 'code'}\n\`\`\`\n`; break;
+    case 'code': {
+      if (sel.startsWith('```')) {
+        rep = sel.replace(/^```[^\n]*\n/, '').replace(/\n```\s*$/, '');
+      } else {
+        rep = `\n\`\`\`\n${sel || 'code'}\n\`\`\`\n`;
+      }
+      break;
+    }
     case 'hr': rep = '\n\n---\n\n'; break;
   }
-  const from = kind === 'h2' ? lineStart : s;
-  const to = kind === 'h2' ? lineStart : e;
   ta.setRangeText(rep, from, to, 'end');
   ta.focus();
-  if (cursorOffset) ta.selectionStart = ta.selectionEnd += cursorOffset;
   hideFloatToolbar();
   syncHighlight();
 }
@@ -396,12 +466,17 @@ function maybeShowFloatToolbar() {
   const pos = caretCoords(ta, ta.selectionStart);
   const wrap = ta.parentElement.getBoundingClientRect();
   const taRect = ta.getBoundingClientRect();
+  bar.hidden = false; // measure first, then clamp inside the editor
+  const bw = bar.offsetWidth || 170;
+  const bh = bar.offsetHeight || 36;
   let left = taRect.left - wrap.left + pos.x;
   let top = taRect.top - wrap.top + pos.y + 30;
-  left = Math.max(4, Math.min(left, wrap.width - 170));
+  left = Math.max(4, Math.min(left, wrap.width - bw - 4));
+  if (top + bh > wrap.height - 4) {
+    top = Math.max(4, taRect.top - wrap.top + pos.y - bh - 8);
+  }
   bar.style.left = `${left}px`;
   bar.style.top = `${top}px`;
-  bar.hidden = false;
 }
 function hideFloatToolbar() {
   $('#float-toolbar').hidden = true;
@@ -421,6 +496,33 @@ function findYtToken(text, pos) {
   }
   return null;
 }
+// Inline markdown rendered in the overlay only (same monospace
+// metrics — styling changes color/weight/style, never advance width,
+// so the transparent textarea caret stays aligned).
+function mdInlineEscaped(h) {
+  h = h.replace(/`([^`\n]+)`/g, '<span class="md-code">$1</span>');
+  h = h.replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, '<span class="md-link">$1</span><span class="md-link-url">]($2)</span>');
+  h = h.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
+  h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  h = h.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+  h = h.replace(/(^|[^\w_])_([^_\n]+)_/g, '$1<em>$2</em>');
+  return h;
+}
+function renderOverlay(seg) {
+  return escapeHtml(seg)
+    .split('\n')
+    .map((line) => {
+      let m;
+      if ((m = line.match(/^(#{1,6}\s)(.*)$/)))
+        return `<span class="md-h">${m[1]}</span><span class="md-hc">${mdInlineEscaped(m[2])}</span>`;
+      if ((m = line.match(/^(&gt;\s?)(.*)$/)))
+        return `<span class="md-quote-marker">${m[1]}</span><span class="md-quote">${mdInlineEscaped(m[2])}</span>`;
+      if ((m = line.match(/^(\s*(?:[-*]|\d+\.)\s)(.*)$/)))
+        return `<span class="md-list-marker">${m[1]}</span>${mdInlineEscaped(m[2])}`;
+      return mdInlineEscaped(line);
+    })
+    .join('\n');
+}
 function syncHighlight() {
   const ta = $('#f-body');
   const hl = $('#body-highlight');
@@ -432,7 +534,7 @@ function syncHighlight() {
   let m;
   let needsFetch = null;
   while ((m = re.exec(text))) {
-    html += escapeHtml(text.slice(last, m.index));
+    html += renderOverlay(text.slice(last, m.index));
     const inner = m[1].trim();
     if (YT_ID_RE.test(inner)) {
       const title = ytTitles[inner] || 'YouTube video';
@@ -445,7 +547,7 @@ function syncHighlight() {
     }
     last = m.index + m[0].length;
   }
-  html += escapeHtml(text.slice(last));
+  html += renderOverlay(text.slice(last));
   hl.innerHTML = html + '\n';
   hl.scrollTop = ta.scrollTop;
   hl.scrollLeft = ta.scrollLeft;
@@ -645,6 +747,22 @@ function tickClock() {
 }
 
 // ------------------------------------------------------------ settings
+let persistTimer = 0;
+async function persistSettings(showToast = false) {
+  if (!settings) return false;
+  try {
+    await invoke('save_settings_cmd', { settings });
+    if (showToast) toast('Settings saved (beside Blogster.exe, portable).');
+    return true;
+  } catch (e) {
+    toast(String(e), true);
+    return false;
+  }
+}
+function persistSoon() {
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => persistSettings(false), 400);
+}
 function applySettings() {
   if (!settings) return;
   const scheme = settings.theme === 'system'
@@ -943,6 +1061,18 @@ let publishing = false;
 async function doPublish(opts = {}) {
   const { x: doX = true, video: doVideo = true, upload: doUpload = false } = opts;
   if (publishing) return;
+  if (xLength().total > 280) {
+    toast(`X post text is ${xLength().total}/280 — over the limit. Shorten the Quick Description, drop a tag or the link, then post again.`, true);
+    return;
+  }
+  if (!ghAuthed) {
+    toast('Not signed in to GitHub — publishing now would only save locally and never reach the site. Use “Sign in to GitHub” at the top of the editor first.', true);
+    return;
+  }
+  if (doUpload && !settings?.youtube_refresh_token) {
+    toast('YouTube is not connected. Connect it in Settings (paste the OAuth client ID/secret, save, then Connect YouTube) — or untick “Upload the Short to YouTube when ready”.', true);
+    return;
+  }
   const payload = {
     mode: editingSlug ? 'update' : 'create',
     currentSlug: editingSlug,
@@ -1099,6 +1229,11 @@ async function init() {
     b.addEventListener('click', () => {
       $('#set-accent-custom').value = c;
       $$('.accent-swatch').forEach((x) => x.classList.toggle('is-active', x === b));
+      if (settings) {
+        settings.accent = c;
+        applySettings();
+        persistSettings(false);
+      }
     });
     accents.appendChild(b);
   });
@@ -1111,6 +1246,7 @@ async function init() {
     return;
   }
   settings = boot.settings;
+  ghAuthed = !!(boot.gh && boot.gh.authed);
   siteRepo = boot.siteRepo || '';
   posts = boot.posts || [];
   applySettings();
@@ -1158,6 +1294,8 @@ async function init() {
   // extras (X handoff / Short generation / YouTube upload) to run.
   $('#btn-publish').addEventListener('click', () => {
     if (publishing) return;
+    updateCounter(); // fresh length/auth state before any popup
+    if (xLength().total > 280) return;
     if (editingSlug) {
       doPublish({ x: false, video: false, upload: false });
     } else {
@@ -1238,12 +1376,60 @@ async function init() {
     }
   });
   body.addEventListener('keydown', async (e) => {
+    if (e.key === 'Escape') {
+      hideFloatToolbar();
+      return;
+    }
     if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey) return;
     if (findYtToken(body.value, body.selectionStart ?? 0)) {
       e.preventDefault();
       await finalizeYtTokenAtCaret();
+      return;
+    }
+    // List/quote continuation: Enter keeps the marker (numbered lists
+    // increment); Enter on an empty item ends the list/quote.
+    if (body.selectionStart === body.selectionEnd) {
+      const pos = body.selectionStart ?? 0;
+      const ls = body.value.lastIndexOf('\n', Math.max(0, pos - 1)) + 1;
+      const leIdx = body.value.indexOf('\n', pos);
+      const le = leIdx === -1 ? body.value.length : leIdx;
+      const line = body.value.slice(ls, le);
+      const lm = line.match(/^(\s*)([-*]|\d+\.)(\s+)(.*)$/);
+      const qm = !lm && line.match(/^(\s*)>(\s?)(.*)$/);
+      if (lm) {
+        e.preventDefault();
+        const [, indent, mark, spaces, content] = lm;
+        if (content.trim() === '' && pos >= ls + indent.length + mark.length + spaces.length) {
+          body.setRangeText('\n', ls, le, 'end');
+        } else {
+          const next = /^\d+$/.test(mark) ? `${parseInt(mark, 10) + 1}.` : mark;
+          body.setRangeText(`\n${indent}${next}${spaces}`, pos, pos, 'end');
+        }
+        syncHighlight();
+        return;
+      }
+      if (qm) {
+        e.preventDefault();
+        const [, indent, sp, content] = qm;
+        if (content.trim() === '' && pos >= ls + indent.length + 1 + sp.length) {
+          body.setRangeText('\n', ls, le, 'end');
+        } else {
+          body.setRangeText(`\n${indent}>${sp || ' '}`, pos, pos, 'end');
+        }
+        syncHighlight();
+      }
     }
   });
+  // Floating toolbar: follow the selection, vanish on click-away,
+  // blur, Escape, or textarea scroll (caret coords would go stale).
+  document.addEventListener('selectionchange', () => {
+    if (document.activeElement === body) maybeShowFloatToolbar();
+    else hideFloatToolbar();
+  });
+  document.addEventListener('mousedown', (e) => {
+    if (!e.target.closest?.('#float-toolbar') && e.target !== body) hideFloatToolbar();
+  });
+  body.addEventListener('scroll', hideFloatToolbar);
   // Preview: click-to-play YouTube facades (gallery + body embeds)
   $('#screen-preview').addEventListener('click', (e) => {
     const btn = e.target.closest?.('[data-yt-play]');
@@ -1263,6 +1449,21 @@ async function init() {
   $('#btn-close-settings').addEventListener('click', () => (panel.hidden = true));
   $('#set-accent-custom').addEventListener('input', (e) => {
     $$('.accent-swatch').forEach((x) => x.classList.toggle('is-active', x.dataset.color === e.target.value));
+    if (settings) {
+      settings.accent = e.target.value;
+      applySettings();
+      persistSoon();
+    }
+  });
+  // Theme/font/mascot apply immediately and autosave.
+  $('#set-theme').addEventListener('change', (e) => {
+    if (settings) { settings.theme = e.target.value; applySettings(); persistSettings(false); }
+  });
+  $('#set-font').addEventListener('change', (e) => {
+    if (settings) { settings.font = e.target.value; applySettings(); persistSettings(false); }
+  });
+  $('#set-mascot').addEventListener('change', (e) => {
+    if (settings) { settings.mascot_enabled = e.target.checked; persistSettings(false); }
   });
   $('#btn-save-settings').addEventListener('click', async () => {
     settings.theme = $('#set-theme').value;
@@ -1276,14 +1477,8 @@ async function init() {
     settings.python_path = $('#set-python').value;
     settings.youtube_client_id = $('#set-yt-client-id').value.trim();
     settings.youtube_client_secret = $('#set-yt-client-secret').value.trim();
-    try {
-      await invoke('save_settings_cmd', { settings });
-      applySettings();
-      toast('Settings saved (beside Blogster.exe, portable).');
-      panel.hidden = true;
-    } catch (e) {
-      toast(String(e), true);
-    }
+    applySettings();
+    if (await persistSettings(true)) panel.hidden = true;
   });
 
   // delete modal
@@ -1338,19 +1533,42 @@ async function init() {
     }
   });
 
-  // GitHub login
+  // GitHub login: backend streams `gh auth login --web`, copies the
+  // device code when it appears and opens the device page itself.
+  // Poll status until done/failed.
   $('#btn-gh-login').addEventListener('click', async () => {
     const st = $('#gh-login-status');
-    st.textContent = 'Running `gh auth login` — complete sign-in in the browser window that opens…';
+    st.textContent = 'Starting GitHub sign-in…';
     try {
-      const out = await invoke('gh_login');
-      st.textContent = out;
-      toast('GitHub CLI authenticated.');
-      $('#gh-banner').hidden = true;
+      await invoke('gh_login');
     } catch (e) {
       st.textContent = String(e);
       toast(String(e), true);
+      return;
     }
+    const timer = setInterval(async () => {
+      let p;
+      try {
+        p = await invoke('gh_login_poll');
+      } catch {
+        return;
+      }
+      if (p.phase === 'running') {
+        st.textContent = p.code
+          ? `Code ${p.code} copied to your clipboard — approve it in the browser window that just opened (${p.url || 'github.com/login/device'}).`
+          : 'Waiting for GitHub device code…';
+      } else if (p.phase === 'done') {
+        clearInterval(timer);
+        ghAuthed = true;
+        st.textContent = p.message || 'GitHub CLI authenticated.';
+        $('#gh-banner').hidden = true;
+        toast('GitHub CLI authenticated.');
+      } else if (p.phase === 'failed') {
+        clearInterval(timer);
+        st.textContent = p.message || 'GitHub login failed.';
+        toast(st.textContent, true);
+      }
+    }, 1500);
   });
 
   resetEditor();
