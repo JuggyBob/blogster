@@ -5,7 +5,8 @@ name: Build Windows portable
 #   bundle_full  : also bundle gh/git/ffmpeg/piper + a fresh site clone
 # Outputs:
 #   - Artifact "Blogster-Windows-portable" (exe + folder skeleton, light)
-#   - Release asset "Blogster-Windows-FULL.zip" (everything included)
+#   - Release asset "Blogster-Windows-FULL.7z" (everything included)
+#   - Release asset "Blogster-Source.7z" (tracked source only, no tools)
 
 on:
   workflow_dispatch:
@@ -161,6 +162,28 @@ jobs:
           $size = (Get-Item $archive).Length / 1MB
           Write-Host "$archive = $([math]::Round($size,1)) MB (7-Zip LZMA2 Ultra)"
 
+      - name: Archive source code (7z LZMA2 Ultra, tracked files only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip) { $sevenZip = "C:\Program Files\7-Zip\7z.exe" }
+          if (-not (Test-Path $sevenZip)) { throw "7-Zip not found on runner" }
+          $tmp = Join-Path $env:RUNNER_TEMP "blogster-source"
+          if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+          New-Item -ItemType Directory -Force $tmp | Out-Null
+          # git archive = tracked files at HEAD only: no .git, no target/,
+          # no node_modules, no bundled tools (ffmpeg/gh/piper), no outputs.
+          git archive --format=zip --prefix=Blogster-Source/ --output="$tmp\src.zip" HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git archive failed with exit code $LASTEXITCODE" }
+          Expand-Archive "$tmp\src.zip" -DestinationPath $tmp -Force
+          $archive = "Blogster-Source.7z"
+          if (Test-Path $archive) { Remove-Item $archive -Force }
+          & $sevenZip a -t7z -mx=9 -ms=on -mf=BCJ -m0=lzma2:d=256m -mmt=on -y $archive "$tmp\Blogster-Source"
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip source archive failed with exit code $LASTEXITCODE" }
+          $size = (Get-Item $archive).Length / 1MB
+          Write-Host "$archive = $([math]::Round($size,1)) MB (source only, 7-Zip LZMA2 Ultra)"
+
       - name: Publish GitHub Release with FULL archive
         if: ${{ inputs.bundle_full }}
         uses: softprops/action-gh-release@v2
@@ -173,4 +196,9 @@ jobs:
             in `site-repo/`. Extract anywhere (7-Zip LZMA2 Ultra archive),
             run Blogster.exe, sign in to GitHub from the in-app prompt.
             Nothing installs, nothing writes to %LOCALAPPDATA%.
-          files: Blogster-Windows-FULL.7z
+
+            `Blogster-Source.7z` is the tracked source code only
+            (no bundled tools, no build outputs), same LZMA2 Ultra settings.
+          files: |
+            Blogster-Windows-FULL.7z
+            Blogster-Source.7z

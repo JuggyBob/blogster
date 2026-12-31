@@ -15,7 +15,7 @@
           <svg viewBox="0 0 48 48" width="30" height="30"><circle cx="24" cy="24" r="22" fill="#101014" stroke="var(--line-strong)"/><path d="M30.5 12.5l5 5L21 32l-6.5 1.8L16.3 27z" fill="#f2f1ee"/></svg>
         </span>
         <span class="sidebar__title font-display">Blogster</span>
-        <button id="btn-collapse" class="icon-btn" title="Collapse sidebar" aria-label="Collapse sidebar">‹</button>
+        <button id="btn-collapse" class="icon-btn" title="Collapse sidebar" aria-label="Collapse sidebar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
       </div>
 
       <div class="sidebar__controls">
@@ -39,7 +39,7 @@
       </button>
     </aside>
 
-    <button id="btn-expand" class="expand-btn" title="Expand sidebar" aria-label="Expand sidebar" hidden>›</button>
+    <button id="btn-expand" class="expand-btn" title="Expand sidebar" aria-label="Expand sidebar" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
 
     <!-- ======================= Main ======================= -->
     <main id="main">
@@ -206,9 +206,37 @@
             <option value="edge">Edge neural (Python)</option>
           </select>
         </label>
-        <label class="field"><span>Piper voice (.onnx)</span><input id="set-tts-voice" type="text" placeholder="bin/piper/voices/voice.onnx" /></label>
-        <label class="field"><span>Edge voice</span><input id="set-edge-voice" type="text" placeholder="en-US-ChristopherNeural" /></label>
-        <label class="field"><span>Python executable</span><input id="set-python" type="text" placeholder="python" /></label>
+        <div class="field">
+          <span>Piper voice (.onnx)</span>
+          <div class="path-row">
+            <input id="set-tts-voice" type="text" placeholder="Auto-detect in bin/piper/voices/" />
+            <button type="button" id="btn-pick-piper" class="btn btn--ghost path-row__btn">Choose…</button>
+            <input id="piper-input" type="file" accept=".onnx" hidden />
+          </div>
+          <small class="field-hint">Stored relative to the Blogster folder when possible. Empty = first voice found in bin/piper/voices/.</small>
+        </div>
+        <label class="field"><span>Edge voice</span>
+          <select id="set-edge-voice">
+            <option value="en-US-ChristopherNeural">Christopher — en-US (male)</option>
+            <option value="en-US-EricNeural">Eric — en-US (male)</option>
+            <option value="en-US-GuyNeural">Guy — en-US (male)</option>
+            <option value="en-US-JennyNeural">Jenny — en-US (female)</option>
+            <option value="en-US-AriaNeural">Aria — en-US (female)</option>
+            <option value="en-GB-RyanNeural">Ryan — en-GB (male)</option>
+            <option value="en-GB-SoniaNeural">Sonia — en-GB (female)</option>
+            <option value="en-AU-WilliamNeural">William — en-AU (male)</option>
+          </select>
+        </label>
+        <div class="field">
+          <span>Python executable (Edge TTS)</span>
+          <div class="path-row">
+            <input id="set-python" type="text" placeholder="Auto (bundled python if present, else PATH)" />
+            <button type="button" id="btn-pick-python" class="btn btn--ghost path-row__btn">Choose…</button>
+            <button type="button" id="btn-reset-python" class="btn btn--ghost path-row__btn" title="Use bundled python if present, else PATH">Reset</button>
+            <input id="python-input" type="file" hidden />
+          </div>
+          <small class="field-hint">Empty = auto-detect (bin/python/… if bundled, else <code>python</code> on PATH). Only needed for the Edge TTS fallback — Piper works offline without it.</small>
+        </div>
       </div>
 
       <div class="settings-group">
@@ -221,7 +249,7 @@
         </div>
         <p id="yt-status" class="settings-note">Not connected.</p>
         <p class="settings-note">
-          One-time setup: Google Cloud Console → enable YouTube Data API v3 →
+          One-time setup: <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener">Google Cloud Console</a> → enable <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener">YouTube Data API v3</a> →
           Credentials → OAuth client ID (type: <b>Desktop app</b>) → paste ID/secret
           here, Save, then Connect. The refresh token is stored in
           <code>settings/config.json</code> beside Blogster.exe — treat that folder as secret.
@@ -265,6 +293,18 @@
       <div class="modal__actions">
         <button id="btn-publish-cancel" class="btn btn--ghost">Cancel</button>
         <button id="btn-confirm-publish" class="btn btn--accent">Post Blog</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Leftover drafts prompt (shown on startup when drafts exist) -->
+  <div id="draft-modal" class="modal-backdrop" hidden>
+    <div class="modal">
+      <h3 class="font-display">Unfinished draft(s) found</h3>
+      <p>Blogster autosaves your editor work into <code>drafts/</code>. Continue writing one, discard it, or decide later.</p>
+      <div id="draft-list" class="draft-list"></div>
+      <div class="modal__actions">
+        <button id="btn-draft-later" class="btn btn--ghost">Decide later</button>
       </div>
     </div>
   </div>

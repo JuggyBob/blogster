@@ -1,12 +1,13 @@
 [package]
 name = "blogster"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 license = "MIT"
 description = "Blogster — portable Tauri shell for the JuggyBob Journal"
 
 [dependencies]
 tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 arboard = "3"

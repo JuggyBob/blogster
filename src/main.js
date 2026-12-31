@@ -41,6 +41,11 @@ let heroes = []; // image: {kind:'image',path,name,alt,caption,previewUrl}
 let inlineFiles = new Map(); // token -> {path,name}
 let ytTitles = {}; // videoId -> title (chip + embed labels)
 let ghAuthed = false;
+let currentDraftId = null;
+let draftDirty = false;
+let draftSaveTimer = 0;
+let portableRoot = '';
+let bootPythonPath = '';
 const ytFetching = new Set();
 const ytThumbUrl = (id) => `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
 const ytWatchUrl = (id) => `https://www.youtube.com/watch?v=${id}`;
@@ -122,12 +127,21 @@ async function fileToBase64(file) {
   return btoa(bin);
 }
 async function stageFile(file) {
-  const staging = editingSlug || `draft-${Date.now().toString(36)}`;
-  return invoke('stage_file', {
-    staging,
+  if (!currentDraftId) {
+    try {
+      currentDraftId = await invoke('draft_id_for_title', { title: $('#f-title').value });
+    } catch {
+      currentDraftId = 'untitled-draft';
+    }
+  }
+  const path = await invoke('stage_file', {
+    draftId: currentDraftId,
     filename: file.name,
     base64Data: await fileToBase64(file),
   });
+  draftDirty = true;
+  scheduleDraftSave();
+  return path;
 }
 async function addHeroFiles(fileList) {
   for (const file of [...fileList]) {
@@ -139,6 +153,7 @@ async function addHeroFiles(fileList) {
       name: file.name,
       alt: file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' '),
       caption: '',
+      stagedName: path.split(/[\\/]/).pop(),
       previewUrl: URL.createObjectURL(file),
     });
   }
@@ -155,7 +170,9 @@ async function resolveHeroVideo(h, rawUrl) {
     h.alt = r.title || '';
     h.previewUrl = ytThumbUrl(r.id);
     if (r.title) ytTitles[r.id] = r.title;
+    draftDirty = true;
     renderHeroes();
+    scheduleDraftSave();
   } catch (e) {
     toast(String(e), true);
   }
@@ -244,7 +261,9 @@ function renderHeroes() {
     rm.title = isVideo ? 'Remove video' : 'Remove image';
     rm.addEventListener('click', () => {
       heroes.splice(i, 1);
+      draftDirty = true;
       renderHeroes();
+      scheduleDraftSave();
     });
     row.append(thumbWrap, fields, rm);
     wrap.appendChild(row);
@@ -266,6 +285,8 @@ function renderTags() {
       editorTags.splice(i, 1);
       renderTags();
       updateCounter();
+      draftDirty = true;
+      scheduleDraftSave();
     });
     chip.appendChild(x);
     wrap.appendChild(chip);
@@ -288,6 +309,8 @@ function addTag(raw) {
   editorTags.push(t);
   renderTags();
   updateCounter();
+  draftDirty = true;
+  scheduleDraftSave();
 }
 
 // ------------------------------------------------------------ markdown helpers
@@ -425,7 +448,7 @@ async function insertInlineImage(file) {
   if (!file.type.startsWith('image/')) return;
   const path = await stageFile(file);
   const token = `i${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}`;
-  inlineFiles.set(token, { path, name: file.name });
+  inlineFiles.set(token, { path, name: file.name, stagedName: path.split(/[\\/]/).pop() });
   const ta = $('#f-body');
   const alt = file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ');
   const md = `\n![${alt}](blogster-inline://${token})\n`;
@@ -747,6 +770,90 @@ function tickClock() {
 }
 
 // ------------------------------------------------------------ settings
+// ------------------------------------------------------------ custom dropdowns
+// Native <select> popups can't be animated/styled cross-platform, so
+// selects get a custom button+menu UI; the native select stays as the
+// value source of truth (hidden), synced both ways.
+const CHEV_SVG =
+  '<svg class="cselect__chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>';
+function syncCSelect(select) {
+  const wrap = select.closest('.cselect');
+  if (!wrap) return;
+  const label = wrap.querySelector('.cselect__label');
+  const opt = select.options[select.selectedIndex];
+  label.textContent = opt ? opt.textContent : '—';
+  label.title = opt ? opt.textContent : '';
+  wrap.querySelectorAll('.cselect__item').forEach((it) => {
+    it.classList.toggle('is-selected', it.dataset.value === select.value);
+  });
+}
+function renderCSelectMenu(select) {
+  const wrap = select.closest('.cselect');
+  if (!wrap) return;
+  const menu = wrap.querySelector('.cselect__menu');
+  menu.innerHTML = '';
+  [...select.options].forEach((opt) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cselect__item' + (opt.value === select.value ? ' is-selected' : '');
+    b.dataset.value = opt.value;
+    b.textContent = opt.textContent;
+    b.title = opt.textContent;
+    b.setAttribute('role', 'option');
+    b.addEventListener('click', () => {
+      select.value = opt.value;
+      syncCSelect(select);
+      wrap.classList.remove('is-open');
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    menu.appendChild(b);
+  });
+}
+function closeCSelects(except) {
+  $$('.cselect.is-open').forEach((w) => {
+    if (w !== except) w.classList.remove('is-open');
+  });
+}
+document.addEventListener('mousedown', (e) => {
+  if (!e.target.closest?.('.cselect')) closeCSelects(null);
+});
+function enhanceSelect(select) {
+  if (!select || select.dataset.enhanced) return;
+  select.dataset.enhanced = '1';
+  const wrap = document.createElement('div');
+  wrap.className = 'cselect';
+  select.parentNode.insertBefore(wrap, select);
+  wrap.appendChild(select);
+  select.classList.add('cselect-native');
+  select.setAttribute('tabindex', '-1');
+  select.setAttribute('aria-hidden', 'true');
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'cselect__btn';
+  btn.innerHTML = '<span class="cselect__label"></span>' + CHEV_SVG;
+  const menu = document.createElement('div');
+  menu.className = 'cselect__menu';
+  menu.setAttribute('role', 'listbox');
+  wrap.append(btn, menu);
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    renderCSelectMenu(select);
+    syncCSelect(select);
+    const was = wrap.classList.contains('is-open');
+    closeCSelects(wrap);
+    wrap.classList.toggle('is-open', !was);
+  });
+  new MutationObserver(() => {
+    renderCSelectMenu(select);
+    syncCSelect(select);
+  }).observe(select, { childList: true });
+  renderCSelectMenu(select);
+  syncCSelect(select);
+}
+function syncAllCSelects() {
+  $$('select[data-enhanced]').forEach((s) => syncCSelect(s));
+}
+
 let persistTimer = 0;
 async function persistSettings(showToast = false) {
   if (!settings) return false;
@@ -783,14 +890,25 @@ function fillSettingsForm() {
   $('#set-site-repo').value = settings.site_repo_dir || '';
   $('#set-tts-provider').value = settings.tts_provider || 'auto';
   $('#set-tts-voice').value = settings.tts_voice || '';
-  $('#set-edge-voice').value = settings.edge_voice || '';
-  $('#set-python').value = settings.python_path || 'python';
+  const edgeSel = $('#set-edge-voice');
+  if (settings.edge_voice && ![...edgeSel.options].some((o) => o.value === settings.edge_voice)) {
+    const o = document.createElement('option');
+    o.value = settings.edge_voice;
+    o.textContent = settings.edge_voice;
+    edgeSel.appendChild(o);
+  }
+  edgeSel.value = settings.edge_voice || 'en-US-ChristopherNeural';
+  $('#set-python').value = settings.python_path || '';
+  $('#set-python').placeholder = bootPythonPath
+    ? `Auto: ${bootPythonPath}`
+    : 'Auto (bundled python if present, else PATH)';
   $('#set-yt-client-id').value = settings.youtube_client_id || '';
   $('#set-yt-client-secret').value = settings.youtube_client_secret || '';
   $('#yt-status').textContent = settings.youtube_refresh_token
     ? 'Connected — uploads enabled.'
     : 'Not connected.';
   $$('.accent-swatch').forEach((b) => b.classList.toggle('is-active', b.dataset.color === settings.accent));
+  syncAllCSelects();
 }
 
 // ------------------------------------------------------------ sidebar list
@@ -852,6 +970,7 @@ function fillTagFilter() {
   sel.innerHTML = '<option value="">All tags</option>' +
     tags.map((t) => `<option value="${t.replace(/"/g, '&quot;')}">#${t}</option>`).join('');
   sel.value = [...sel.options].some((o) => o.value === current) ? current : '';
+  syncCSelect(sel);
 }
 
 // ------------------------------------------------------------ preview
@@ -991,6 +1110,8 @@ async function openPreview(slug) {
 // ------------------------------------------------------------ editor
 function resetEditor() {
   editingSlug = null;
+  currentDraftId = null;
+  draftDirty = false;
   heroes = [];
   inlineFiles.clear();
   editorTags = [];
@@ -1050,11 +1171,177 @@ async function loadIntoEditor(meta, body) {
     }
   }
   inlineFiles.clear();
+  currentDraftId = `${meta.slug}-draft`;
+  draftDirty = false;
   renderHeroes();
   renderTags();
   updateCounter();
   syncHighlight();
   showScreen('editor');
+}
+
+// ------------------------------------------------------------ drafts
+// Work-in-progress editor state autosaves to drafts/<name>-draft/
+// (draft.json + images/). On publish the folder moves to posts/<slug>/.
+function scheduleDraftSave() {
+  if (!draftDirty) return;
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(() => saveDraftNow(), 700);
+}
+async function saveDraftNow() {
+  if (!draftDirty) return;
+  try {
+    if (!currentDraftId) {
+      currentDraftId = await invoke('draft_id_for_title', { title: $('#f-title').value });
+    }
+    // Untitled drafts adopt the post title as their folder name.
+    const title = $('#f-title').value.trim();
+    if (currentDraftId.startsWith('untitled') && title) {
+      const desired = await invoke('draft_id_for_title', { title });
+      if (desired && desired !== currentDraftId) {
+        try {
+          currentDraftId = await invoke('rename_draft', { oldId: currentDraftId, newId: desired });
+        } catch {}
+      }
+    }
+    const data = {
+      title: $('#f-title').value,
+      description: $('#f-description').value,
+      tags: [...editorTags],
+      link: $('#f-link').value,
+      body: $('#f-body').value,
+      heroes: heroes.map((h) =>
+        h.kind === 'youtube'
+          ? { kind: 'youtube', videoId: h.videoId, url: h.url, title: h.title, alt: h.alt, caption: h.caption }
+          : {
+              kind: 'image',
+              filename: h.stagedName || null,
+              path: h.stagedName ? null : h.path,
+              alt: h.alt,
+              caption: h.caption,
+            }
+      ),
+      inlineFiles: [...inlineFiles.entries()].map(([token, v]) => ({
+        token,
+        filename: v.stagedName || null,
+        path: v.stagedName ? null : v.path,
+        name: v.name,
+      })),
+      editingSlug,
+      updatedAt: new Date().toISOString(),
+    };
+    await invoke('save_draft', { draftId: currentDraftId, data });
+    draftDirty = false;
+  } catch (e) {
+    console.warn('draft autosave failed', e);
+  }
+}
+async function applyDraftData(data, draftId) {
+  currentDraftId = draftId;
+  draftDirty = false;
+  editingSlug = data.editingSlug || null;
+  currentSlug = editingSlug;
+  $('#f-title').value = data.title || '';
+  $('#f-description').value = data.description || '';
+  $('#f-link').value = data.link || '';
+  $('#f-body').value = data.body || '';
+  editorTags = [...(data.tags || [])];
+  $('#editor-heading').textContent = editingSlug ? 'Edit post' : 'New post';
+  $('#btn-publish').textContent = editingSlug ? 'Update Post' : 'Post Blog';
+  for (const h of data.heroes || []) {
+    if (h.kind === 'youtube') {
+      if (h.title && h.videoId) ytTitles[h.videoId] = h.title;
+      heroes.push({
+        kind: 'youtube',
+        videoId: h.videoId || '',
+        url: h.url || (h.videoId ? ytWatchUrl(h.videoId) : ''),
+        title: h.title || '',
+        alt: h.alt || h.title || '',
+        caption: h.caption || '',
+        previewUrl: h.videoId ? ytThumbUrl(h.videoId) : '',
+      });
+    } else {
+      const p = h.absPath || h.path;
+      if (!p) continue;
+      let previewUrl = p;
+      try {
+        previewUrl = await invoke('read_image_data_url', { path: p });
+      } catch {}
+      heroes.push({
+        kind: 'image',
+        path: p,
+        name: p.split(/[\\/]/).pop() || 'image',
+        stagedName: h.filename || null,
+        alt: h.alt || '',
+        caption: h.caption || '',
+        previewUrl,
+      });
+    }
+  }
+  inlineFiles.clear();
+  for (const f of data.inlineFiles || []) {
+    const p = f.absPath || f.path;
+    if (p) inlineFiles.set(f.token, { path: p, name: f.name, stagedName: f.filename || null });
+  }
+  renderHeroes();
+  renderTags();
+  updateCounter();
+  syncHighlight();
+  showScreen('editor');
+}
+async function offerDraftsOnStartup() {
+  let drafts = [];
+  try {
+    drafts = await invoke('list_drafts');
+  } catch {
+    return;
+  }
+  if (!drafts?.length) return;
+  const modal = $('#draft-modal');
+  const list = $('#draft-list');
+  list.innerHTML = '';
+  drafts.forEach((d) => {
+    const row = document.createElement('div');
+    row.className = 'draft-row';
+    const info = document.createElement('div');
+    info.className = 'draft-row__info';
+    const t = document.createElement('span');
+    t.className = 'draft-row__title';
+    t.textContent = d.title || d.id;
+    const meta = document.createElement('span');
+    meta.className = 'draft-row__meta';
+    meta.textContent = `${d.id}${d.updatedAt ? ' · saved ' + new Date(d.updatedAt).toLocaleString() : ''}`;
+    info.append(t, meta);
+    const cont = document.createElement('button');
+    cont.className = 'btn btn--accent';
+    cont.textContent = 'Continue writing';
+    cont.addEventListener('click', async () => {
+      try {
+        const data = await invoke('load_draft', { draftId: d.id });
+        modal.hidden = true;
+        await applyDraftData(data, d.id);
+        toast('Draft restored exactly as you left it.');
+      } catch (e) {
+        toast(String(e), true);
+      }
+    });
+    const disc = document.createElement('button');
+    disc.className = 'btn btn--ghost';
+    disc.textContent = 'Discard';
+    disc.addEventListener('click', async () => {
+      try {
+        await invoke('delete_draft', { draftId: d.id });
+        row.remove();
+        if (!list.children.length) modal.hidden = true;
+        toast('Draft discarded.');
+      } catch (e) {
+        toast(String(e), true);
+      }
+    });
+    row.append(info, cont, disc);
+    list.appendChild(row);
+  });
+  modal.hidden = false;
 }
 
 let publishing = false;
@@ -1073,6 +1360,11 @@ async function doPublish(opts = {}) {
     toast('YouTube is not connected. Connect it in Settings (paste the OAuth client ID/secret, save, then Connect YouTube) — or untick “Upload the Short to YouTube when ready”.', true);
     return;
   }
+  if (!currentDraftId) {
+    try {
+      currentDraftId = await invoke('draft_id_for_title', { title: $('#f-title').value });
+    } catch {}
+  }
   const payload = {
     mode: editingSlug ? 'update' : 'create',
     currentSlug: editingSlug,
@@ -1081,6 +1373,7 @@ async function doPublish(opts = {}) {
     tags: editorTags,
     link: $('#f-link').value,
     body: $('#f-body').value,
+    draftId: currentDraftId,
     heroMedia: heroes.map((h) =>
       h.kind === 'youtube'
         ? {
@@ -1142,6 +1435,8 @@ async function doPublish(opts = {}) {
       }
     }
     editingSlug = null;
+    currentDraftId = null;
+    draftDirty = false;
     currentSlug = slug;
     showScreen('home');
     renderPostList();
@@ -1238,6 +1533,10 @@ async function init() {
     accents.appendChild(b);
   });
 
+  // Replace native selects with animated custom dropdowns.
+  ['sort-select', 'tag-select', 'set-theme', 'set-tts-provider', 'set-font', 'set-edge-voice']
+    .forEach((id) => enhanceSelect(document.getElementById(id)));
+
   let boot;
   try {
     boot = await invoke('bootstrap');
@@ -1246,6 +1545,8 @@ async function init() {
     return;
   }
   settings = boot.settings;
+  portableRoot = boot.root || '';
+  bootPythonPath = boot.pythonPath || '';
   ghAuthed = !!(boot.gh && boot.gh.authed);
   siteRepo = boot.siteRepo || '';
   posts = boot.posts || [];
@@ -1368,6 +1669,16 @@ async function init() {
     addHeroVideo();
   });
   body.addEventListener('input', syncHighlight);
+  body.addEventListener('input', () => {
+    draftDirty = true;
+    scheduleDraftSave();
+  });
+  ['f-title', 'f-description', 'f-link'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('input', () => {
+      draftDirty = true;
+      scheduleDraftSave();
+    });
+  });
   body.addEventListener('scroll', () => {
     const hl = $('#body-highlight');
     if (hl) {
@@ -1465,6 +1776,65 @@ async function init() {
   $('#set-mascot').addEventListener('change', (e) => {
     if (settings) { settings.mascot_enabled = e.target.checked; persistSettings(false); }
   });
+  // Path choosers (python / piper voice): native dialog via the
+  // dialog plugin; the text field stays editable as a fallback.
+  const relDisplay = (abs) => {
+    const root = (portableRoot || '').replace(/[\\/]+$/, '');
+    return root && abs.startsWith(root)
+      ? abs.slice(root.length).replace(/^[\\/]+/, '')
+      : abs;
+  };
+  async function pickPath(filters) {
+    try {
+      const picked = await invoke('plugin:dialog|open', {
+        options: { multiple: false, directory: false, filters },
+      });
+      if (!picked) return null;
+      return typeof picked === 'string' ? picked : picked.path || null;
+    } catch (e) {
+      toast(`File picker unavailable (${e}) — type or paste the path instead.`, true);
+      return null;
+    }
+  }
+  $('#btn-pick-python').addEventListener('click', async () => {
+    const picked = await pickPath([{ name: 'Python executable', extensions: ['exe'] }]);
+    if (picked && settings) {
+      const rel = relDisplay(picked);
+      $('#set-python').value = rel;
+      settings.python_path = rel;
+      persistSettings(false);
+      toast(`Python: ${rel}`);
+    }
+  });
+  $('#btn-reset-python').addEventListener('click', () => {
+    $('#set-python').value = '';
+    if (settings) { settings.python_path = ''; persistSettings(false); }
+    toast(bootPythonPath ? `Python auto: ${bootPythonPath}` : 'Python auto (bundled if present, else PATH).');
+  });
+  $('#btn-pick-piper').addEventListener('click', async () => {
+    const picked = await pickPath([{ name: 'Piper voice', extensions: ['onnx'] }]);
+    if (picked && settings) {
+      const rel = relDisplay(picked);
+      $('#set-tts-voice').value = rel;
+      settings.tts_voice = rel;
+      persistSettings(false);
+      toast(`Piper voice: ${rel}`);
+    }
+  });
+  // Manual edits to path fields persist too (debounced autosave).
+  $('#set-python').addEventListener('input', (e) => {
+    if (settings) { settings.python_path = e.target.value.trim(); persistSoon(); }
+  });
+  $('#set-tts-voice').addEventListener('input', (e) => {
+    if (settings) { settings.tts_voice = e.target.value.trim(); persistSoon(); }
+  });
+  // External links (e.g. Google Cloud Console) open in the system browser.
+  $$('#settings-panel a[target="_blank"]').forEach((a) => {
+    a.addEventListener('click', (e) => {
+      e.preventDefault();
+      invoke('open_url', { url: a.href }).catch(() => {});
+    });
+  });
   $('#btn-save-settings').addEventListener('click', async () => {
     settings.theme = $('#set-theme').value;
     settings.accent = $('#set-accent-custom').value;
@@ -1478,7 +1848,7 @@ async function init() {
     settings.youtube_client_id = $('#set-yt-client-id').value.trim();
     settings.youtube_client_secret = $('#set-yt-client-secret').value.trim();
     applySettings();
-    if (await persistSettings(true)) panel.hidden = true;
+    await persistSettings(true); // panel stays open — autosave keeps it in sync
   });
 
   // delete modal
@@ -1571,7 +1941,12 @@ async function init() {
     }, 1500);
   });
 
+  $('#btn-draft-later').addEventListener('click', () => {
+    $('#draft-modal').hidden = true;
+  });
+
   resetEditor();
+  offerDraftsOnStartup();
 }
 
 document.addEventListener('DOMContentLoaded', init);

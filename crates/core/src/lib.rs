@@ -22,6 +22,11 @@ pub struct PortablePaths {
     pub assets_dir: PathBuf,
     pub bin_dir: PathBuf,
     pub site_repo_dir: PathBuf,
+    /// Unfinished editor drafts: drafts/<name>-draft/draft.json + images/.
+    pub drafts_dir: PathBuf,
+    /// Published posts' draft folders, moved here on publish:
+    /// posts/<slug>/ (draft.json + images/ as an archive of the session).
+    pub posts_dir: PathBuf,
 }
 
 impl PortablePaths {
@@ -43,8 +48,10 @@ impl PortablePaths {
             temp_dir: root.join("temp"),
             assets_dir: root.join("assets"),
             bin_dir: root.join("bin"),
-            root,
             site_repo_dir,
+            drafts_dir: root.join("drafts"),
+            posts_dir: root.join("posts"),
+            root,
         }
     }
 
@@ -56,6 +63,8 @@ impl PortablePaths {
             &self.assets_dir,
             &self.assets_dir.join("mascot"),
             &self.bin_dir,
+            &self.drafts_dir,
+            &self.posts_dir,
         ] {
             std::fs::create_dir_all(dir)?;
         }

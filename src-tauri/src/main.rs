@@ -60,6 +60,36 @@ fn tool_path(paths: &PortablePaths, name: &str) -> String {
     name.to_string()
 }
 
+/// Resolve the Python interpreter for Edge TTS: explicit setting wins
+/// (relative paths are resolved against the portable root); empty or
+/// plain "python" means auto — bundled bin/python if present, else PATH.
+fn resolved_python(paths: &PortablePaths, settings: &Settings) -> String {
+    let raw = settings.python_path.trim();
+    if raw.is_empty() || raw == "python" {
+        for cand in [
+            paths.bin_dir.join("python").join("python.exe"),
+            paths.bin_dir.join("python.exe"),
+            paths.bin_dir.join("python").join("python"),
+        ] {
+            if cand.is_file() {
+                return path_str(&cand);
+            }
+        }
+        return "python".to_string();
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        raw.to_string()
+    } else {
+        let full = paths.root.join(raw);
+        if full.is_file() {
+            path_str(&full)
+        } else {
+            raw.to_string()
+        }
+    }
+}
+
 fn run_output(
     program: &str,
     args: &[String],
@@ -127,6 +157,7 @@ fn bootstrap(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, Str
         "posts": posts,
         "tags": all_tags(&list_posts(paths)),
         "gh": gh,
+        "pythonPath": resolved_python(paths, &settings),
     }))
 }
 
@@ -353,11 +384,11 @@ fn load_post_cmd(state: tauri::State<'_, AppState>, slug: String) -> Result<Load
     Ok(LoadedPost { meta, body })
 }
 
-/// Stage an uploaded/pasted file's bytes under temp/<staging>/incoming/.
+/// Stage an uploaded/pasted file's bytes under drafts/<draft-id>/images/.
 #[tauri::command]
 fn stage_file(
     state: tauri::State<'_, AppState>,
-    staging: String,
+    draft_id: String,
     filename: String,
     base64_data: String,
 ) -> Result<String, String> {
@@ -372,7 +403,10 @@ fn stage_file(
             format!("{stem}.{ext}")
         }
     };
-    let dir = paths.temp_dir.join(slugify(&staging)).join("incoming");
+    let dir = paths
+        .drafts_dir
+        .join(slugify(&draft_id))
+        .join("images");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let bytes = B64
         .decode(base64_data.as_bytes())
@@ -386,6 +420,147 @@ fn stage_file(
     }
     std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
     Ok(path_str(&target))
+}
+
+// ------------------------------------------------------------------- drafts
+// Drafts live in drafts/<name>-draft/ (draft.json + images/). On
+// publish the folder moves to posts/<slug>/ as the session archive.
+
+fn draft_existing_ids(paths: &PortablePaths) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&paths.drafts_dir) {
+        for e in entries.flatten() {
+            if e.path().is_dir() {
+                ids.push(e.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    ids.sort();
+    ids
+}
+
+#[tauri::command]
+fn draft_id_for_title(state: tauri::State<'_, AppState>, title: String) -> String {
+    let paths = &state.paths;
+    let _ = paths.ensure_dirs();
+    draft_folder_name(&title, &draft_existing_ids(paths))
+}
+
+#[tauri::command]
+fn list_drafts(state: tauri::State<'_, AppState>) -> Vec<serde_json::Value> {
+    let paths = &state.paths;
+    let _ = paths.ensure_dirs();
+    let mut out = Vec::new();
+    for id in draft_existing_ids(paths) {
+        let file = paths.drafts_dir.join(&id).join("draft.json");
+        let (title, updated) = match std::fs::read_to_string(&file) {
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => (
+                    v.get("title")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    v.get("updatedAt")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                ),
+                Err(_) => (String::new(), String::new()),
+            },
+            Err(_) => continue,
+        };
+        out.push(serde_json::json!({
+            "id": id,
+            "title": if title.is_empty() { "Untitled draft".to_string() } else { title },
+            "updatedAt": updated,
+        }));
+    }
+    out.sort_by(|a, b| {
+        b.get("updatedAt")
+            .and_then(|v| v.as_str())
+            .cmp(&a.get("updatedAt").and_then(|v| v.as_str()))
+    });
+    out
+}
+
+#[tauri::command]
+fn load_draft(state: tauri::State<'_, AppState>, draft_id: String) -> Result<serde_json::Value, String> {
+    let paths = &state.paths;
+    let dir = paths.drafts_dir.join(slugify(&draft_id));
+    let text = std::fs::read_to_string(dir.join("draft.json"))
+        .map_err(|e| format!("Could not read draft: {e}"))?;
+    let mut v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("Draft data corrupt: {e}"))?;
+    let augment = |arr: &mut Vec<serde_json::Value>| {
+        for item in arr.iter_mut() {
+            let abs = item
+                .get("filename")
+                .and_then(|f| f.as_str())
+                .filter(|f| !f.is_empty())
+                .map(|f| path_str(&dir.join("images").join(f)))
+                .or_else(|| {
+                    item.get("path")
+                        .and_then(|p| p.as_str())
+                        .map(|s| s.to_string())
+                });
+            if let Some(abs) = abs {
+                item["absPath"] = serde_json::Value::String(abs);
+            }
+        }
+    };
+    if let Some(heroes) = v.get_mut("heroes").and_then(|h| h.as_array_mut()) {
+        augment(heroes);
+    }
+    if let Some(inline) = v.get_mut("inlineFiles").and_then(|h| h.as_array_mut()) {
+        augment(inline);
+    }
+    Ok(v)
+}
+
+#[tauri::command]
+fn save_draft(
+    state: tauri::State<'_, AppState>,
+    draft_id: String,
+    data: serde_json::Value,
+) -> Result<(), String> {
+    let paths = &state.paths;
+    paths.ensure_dirs().map_err(|e| e.to_string())?;
+    let dir = paths.drafts_dir.join(slugify(&draft_id));
+    std::fs::create_dir_all(dir.join("images")).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("draft.json"), text).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_draft(state: tauri::State<'_, AppState>, draft_id: String) -> Result<(), String> {
+    let dir = state.paths.drafts_dir.join(slugify(&draft_id));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn rename_draft(
+    state: tauri::State<'_, AppState>,
+    old_id: String,
+    new_id: String,
+) -> Result<String, String> {
+    let paths = &state.paths;
+    let from = paths.drafts_dir.join(slugify(&old_id));
+    let new_id = slugify(&new_id);
+    let to = paths.drafts_dir.join(&new_id);
+    if from == to {
+        return Ok(new_id);
+    }
+    if to.exists() {
+        return Err(format!("A draft folder named {new_id} already exists."));
+    }
+    if from.exists() {
+        std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
+    }
+    Ok(new_id)
 }
 
 /// Read a local image as a data URL for in-app previews.
@@ -489,6 +664,9 @@ struct PublishPayload {
     /// in the body into embed HTML (site copy only).
     #[serde(default)]
     youtube_titles: std::collections::HashMap<String, String>,
+    /// Editor draft folder to archive into posts/<slug>/ after publish.
+    #[serde(default)]
+    draft_id: Option<String>,
     inline_files: Vec<InlineFile>,
 }
 
@@ -821,6 +999,30 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
         })
         .cloned()
         .collect();
+    // Archive the editor draft folder into posts/<slug>/.
+    if let Some(did) = payload
+        .draft_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let from = paths.drafts_dir.join(slugify(did));
+        if from.is_dir() {
+            let to = paths.posts_dir.join(&slug);
+            let moved = (|| -> std::io::Result<()> {
+                std::fs::create_dir_all(&paths.posts_dir)?;
+                if to.exists() {
+                    std::fs::remove_dir_all(&to)?;
+                }
+                std::fs::rename(&from, &to)
+            })();
+            if let Err(e) = moved {
+                warnings.push(format!(
+                    "Published, but the draft folder could not be moved to posts/: {e}"
+                ));
+            }
+        }
+    }
+
     let (committed, pushed) = if site_repo.join(".git").exists() {
         commit_changes(
             paths,
@@ -1105,11 +1307,7 @@ fn run_tts(
     };
 
     let try_edge = |errors: &mut Vec<String>| -> Option<PathBuf> {
-        let python = if settings.python_path.trim().is_empty() {
-            "python".to_string()
-        } else {
-            settings.python_path.trim().to_string()
-        };
+        let python = resolved_python(paths, settings);
         let out = run_output(
             &python,
             &[
@@ -1343,6 +1541,7 @@ fn main() {
     let paths_for_setup = paths.clone();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             paths,
             gh_login: std::sync::Arc::new(std::sync::Mutex::new(GhLoginState::default())),
@@ -1372,6 +1571,12 @@ fn main() {
             list_posts_cmd,
             load_post_cmd,
             stage_file,
+            draft_id_for_title,
+            list_drafts,
+            load_draft,
+            save_draft,
+            delete_draft,
+            rename_draft,
             read_image_data_url,
             publish_post,
             delete_post_cmd,

@@ -62,7 +62,7 @@ impl Default for Settings {
             tts_provider: "auto".into(),
             tts_voice: String::new(),
             piper_path: String::new(),
-            python_path: "python".into(),
+            python_path: String::new(), // empty = auto (bundled python if present, else PATH)
             edge_voice: "en-US-ChristopherNeural".into(),
             mascot_enabled: true,
             site_url: default_site_url(),
@@ -117,6 +117,35 @@ pub struct GalleryImage {
     pub alt: String,
     #[serde(default)]
     pub caption: Option<String>,
+}
+
+/// Folder name for a new draft: `<slugified-title>-draft`, or
+/// `untitled-draft`, `untitled1-draft`, … when there's no title yet.
+/// Collisions with `existing` folder names get numeric suffixes.
+pub fn draft_folder_name(title: &str, existing: &[String]) -> String {
+    let base = slugify(title);
+    let untitled = title.trim().is_empty() || base == "post";
+    let candidate = |n: usize| -> String {
+        if untitled {
+            if n == 0 {
+                "untitled-draft".to_string()
+            } else {
+                format!("untitled{n}-draft")
+            }
+        } else if n == 0 {
+            format!("{base}-draft")
+        } else {
+            format!("{base}-{}-draft", n + 1)
+        }
+    };
+    let mut n = 0usize;
+    loop {
+        let name = candidate(n);
+        if !existing.iter().any(|e| e == &name) {
+            return name;
+        }
+        n += 1;
+    }
 }
 
 pub fn load_settings(paths: &PortablePaths) -> Settings {
@@ -273,6 +302,20 @@ mod tests {
             video_progress: None,
             youtube_video_id: None,
         }
+    }
+
+    #[test]
+    fn draft_folder_naming() {
+        let none: Vec<String> = Vec::new();
+        assert_eq!(draft_folder_name("My Cool Post!", &none), "my-cool-post-draft");
+        assert_eq!(draft_folder_name("", &none), "untitled-draft");
+        assert_eq!(draft_folder_name("   ", &none), "untitled-draft");
+        let some = vec!["untitled-draft".to_string()];
+        assert_eq!(draft_folder_name("", &some), "untitled1-draft");
+        let some2 = vec!["untitled-draft".to_string(), "untitled1-draft".to_string()];
+        assert_eq!(draft_folder_name("", &some2), "untitled2-draft");
+        let titled = vec!["my-post-draft".to_string()];
+        assert_eq!(draft_folder_name("My Post", &titled), "my-post-2-draft");
     }
 
     #[test]
