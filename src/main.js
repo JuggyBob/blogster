@@ -489,7 +489,7 @@ function loadYtFacade(btn) {
   if (!box || !YT_ID_RE.test(id)) return;
   const title = escapeHtml(btn.dataset.videoTitle || 'YouTube video');
   box.innerHTML =
-    `<iframe src="https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0" title="${title}" loading="lazy" allowfullscreen allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"></iframe>`;
+    `<iframe src="https://www.youtube-nocookie.com/embed/${id}?autoplay=1&mute=1&playsinline=1&controls=1&rel=0" title="${title}" loading="lazy" allowfullscreen allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"></iframe>`;
 }
 
 // ------------------------------------------------------------ markdown rendering (preview)
