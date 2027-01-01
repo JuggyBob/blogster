@@ -184,6 +184,27 @@ jobs:
           $size = (Get-Item $archive).Length / 1MB
           Write-Host "$archive = $([math]::Round($size,1)) MB (source only, 7-Zip LZMA2 Ultra)"
 
+      - name: Archive exe-only update (7z LZMA2 Ultra)
+        if: ${{ inputs.bundle_full }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip) { $sevenZip = "C:\Program Files\7-Zip\7z.exe" }
+          if (-not (Test-Path $sevenZip)) { throw "7-Zip not found on runner" }
+          $archive = "Blogster-Update.7z"
+          if (Test-Path $archive) { Remove-Item $archive -Force }
+          # Exe at archive root: extract next to the existing portable\
+          # Blogster.exe and replace it. Settings, drafts, posts and
+          # bundled tools (ffmpeg/Piper/gh) stay untouched.
+          Push-Location portable
+          try {
+            & $sevenZip a -t7z -mx=9 -ms=on -mf=BCJ -m0=lzma2:d=256m -mmt=on -y "..\$archive" "Blogster.exe"
+            if ($LASTEXITCODE -ne 0) { throw "7-Zip update archive failed with exit code $LASTEXITCODE" }
+          } finally { Pop-Location }
+          $size = (Get-Item $archive).Length / 1MB
+          Write-Host "$archive = $([math]::Round($size,1)) MB (exe-only update)"
+
       - name: Publish GitHub Release with FULL archive
         if: ${{ inputs.bundle_full }}
         uses: softprops/action-gh-release@v2
@@ -199,6 +220,15 @@ jobs:
 
             `Blogster-Source.7z` is the tracked source code only
             (no bundled tools, no build outputs), same LZMA2 Ultra settings.
+
+            **Updating an existing copy (saves data):** download
+            `Blogster-Update.7z` (exe only, ~15 MB), extract it, and
+            replace `Blogster.exe` inside your existing `portable\`
+            folder. Settings, drafts, posts, videos and bundled tools
+            (ffmpeg/Piper/gh) stay untouched — you only need the FULL
+            bundle for a first install or if a release changes tools
+            (the notes will say so).
           files: |
             Blogster-Windows-FULL.7z
             Blogster-Source.7z
+            Blogster-Update.7z
