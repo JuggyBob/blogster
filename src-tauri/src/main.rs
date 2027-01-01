@@ -205,6 +205,25 @@ fn run_output_timeout(
     })
 }
 
+/// Modern crop dialect (`eval=frame` + `clamp()`) needs ffmpeg >= 8.
+/// Unknown/unparseable versions fall back to the compatible dialect.
+fn ffmpeg_supports_modern_crop(ffmpeg: &str) -> bool {
+    if let Ok(out) = run_output(ffmpeg, &["-version".into()], None) {
+        let text = combined(&out);
+        if let Some(pos) = text.find("ffmpeg version ") {
+            let rest = &text[pos + "ffmpeg version ".len()..];
+            let major: u32 = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0);
+            return major >= 8;
+        }
+    }
+    false
+}
+
 fn tail_text(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
@@ -1972,6 +1991,7 @@ fn generate_video_impl(paths: &PortablePaths, slug: &str) -> Result<(), String> 
         }
 
         let output = temp_dir.join("short.mp4");
+        let ffmpeg = tool_path(paths, "ffmpeg");
         let params = VideoBuildParams {
             hero_paths: heroes.iter().map(|p| path_str(p)).collect(),
             audio_path: path_str(&audio),
@@ -1980,8 +2000,8 @@ fn generate_video_impl(paths: &PortablePaths, slug: &str) -> Result<(), String> 
             sentences,
             total_duration: duration,
             output_path: path_str(&output),
+            compat_crop: !ffmpeg_supports_modern_crop(&ffmpeg),
         };
-        let ffmpeg = tool_path(paths, "ffmpeg");
         let out = run_output_timeout(&ffmpeg, &build_ffmpeg_args(&params), None, 900)?;
         if !out.status.success() || !output.exists() {
             return Err(format!(

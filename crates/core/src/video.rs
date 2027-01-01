@@ -229,6 +229,11 @@ pub struct VideoBuildParams {
     pub sentences: Vec<SentenceTiming>,
     pub total_duration: f64,
     pub output_path: String,
+    /// True for ffmpeg < 8: avoids crop `eval=frame` and `clamp()`
+    /// (both unavailable there) in favour of min/max expressions.
+    /// The background drift crop then evaluates once (static crop)
+    /// instead of per-frame — everything else still animates.
+    pub compat_crop: bool,
 }
 
 /// Build the full ffmpeg argument list for a 1080x1920 Short:
@@ -314,8 +319,16 @@ pub fn build_ffmpeg_args(p: &VideoBuildParams) -> Vec<String> {
         let reveal = 1.2f64.min(dur * 0.4);
         let pullback_at = (seg.end - 0.45).max(seg.start + reveal);
         // Blurred, slowly drifting background.
+        // Compat mode swaps t (undefined at crop config time on old
+        // ffmpeg) for n/fps (frame number — always defined).
+        let eval_suffix = if p.compat_crop { "" } else { ":eval=frame" };
+        let drift_arg = if p.compat_crop {
+            format!("n/{fps}")
+        } else {
+            "t".to_string()
+        };
         fc.push(format!(
-            "[{}:v]scale=1240:2200:force_original_aspect_ratio=increase,crop=1240:2200,gblur=sigma=22,eq=brightness='0.02*sin(2*PI*t/3.5)':saturation=1.12,setsar=1,crop=1080:1920:x='(iw-1080)/2+70*sin(2*PI*t/13)':y='(ih-1920)/2+70*cos(2*PI*t/17)':eval=frame,trim=end_frame={frames},setpts=PTS-STARTPTS[bg{si}]",
+            "[{}:v]scale=1240:2200:force_original_aspect_ratio=increase,crop=1240:2200,gblur=sigma=22,eq=brightness='0.02*sin(2*PI*t/3.5)':saturation=1.12,setsar=1,crop=1080:1920:x='(iw-1080)/2+70*sin(2*PI*{drift_arg}/13)':y='(ih-1920)/2+70*cos(2*PI*{drift_arg}/17)'{eval_suffix},trim=end_frame={frames},setpts=PTS-STARTPTS[bg{si}]",
             seg.hero,
             frames = (dur * fps as f64).ceil() as u64
         ));
@@ -323,11 +336,28 @@ pub fn build_ffmpeg_args(p: &VideoBuildParams) -> Vec<String> {
             // Sharp foreground card, revealed by an expanding center
             // crop (reliable stand-in for a circular reveal mask),
             // held, then pulled back just before the crossfade.
+            let (reveal_expr, fg_eval_suffix) = if p.compat_crop {
+                (
+                    format!(
+                        "min(1,max(0.15,(n/{fps}-{start:.3})/{reveal:.3}))",
+                        fps = fps,
+                        start = seg.start,
+                        reveal = reveal
+                    ),
+                    "",
+                )
+            } else {
+                (
+                    format!("clamp((t-{:.3})/{:.3},0.15,1)", seg.start, reveal),
+                    ":eval=frame",
+                )
+            };
             fc.push(format!(
-                "[{}:v]scale=920:-2,format=rgba,crop=w='iw*clamp((t-{start:.3})/{reveal:.3},0.15,1)':h='ih*clamp((t-{start:.3})/{reveal:.3},0.15,1)':x='(iw-ow)/2':y='(ih-oh)/2':eval=frame,fade=t=in:st={start:.3}:d=0.25:alpha=1,fade=t=out:st={pull:.3}:d=0.4:alpha=1,trim=end_frame={frames},setpts=PTS-STARTPTS[fg{si}]",
+                "[{}:v]scale=920:-2,format=rgba,crop=w='iw*{w}':h='ih*{w}':x='(iw-ow)/2':y='(ih-oh)/2'{eval_suffix},fade=t=in:st={start:.3}:d=0.25:alpha=1,fade=t=out:st={pull:.3}:d=0.4:alpha=1,trim=end_frame={frames},setpts=PTS-STARTPTS[fg{si}]",
                 seg.hero,
+                w = reveal_expr,
+                eval_suffix = fg_eval_suffix,
                 start = seg.start,
-                reveal = reveal,
                 pull = pullback_at,
                 frames = (dur * fps as f64).ceil() as u64
             ));
@@ -487,6 +517,7 @@ mod tests {
             sentences,
             total_duration: 6.0,
             output_path: "short.mp4".into(),
+            compat_crop: false,
         };
         let args = build_ffmpeg_args(&params);
         let fc = args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1].clone();
@@ -526,8 +557,32 @@ mod tests {
             sentences: vec![],
             total_duration: 5.0,
             output_path: "o.mp4".into(),
+            compat_crop: true,
         };
         let args = build_ffmpeg_args(&params);
         assert!(args.iter().any(|a| a.contains("color=c=")));
+    }
+
+    #[test]
+    fn compat_crop_avoids_eval_and_clamp() {
+        let sentences = estimate_timings(
+            &split_sentences("First sentence here. Second one follows."),
+            6.0,
+        );
+        let params = VideoBuildParams {
+            hero_paths: vec!["hero.png".into()],
+            audio_path: "a.wav".into(),
+            ass_path: "s.ass".into(),
+            mascot_poses: vec![],
+            sentences,
+            total_duration: 6.0,
+            output_path: "o.mp4".into(),
+            compat_crop: true,
+        };
+        let args = build_ffmpeg_args(&params);
+        let fc = args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1].clone();
+        assert!(!fc.contains("clamp("), "compat mode must not use clamp()");
+        assert!(!fc.contains("crop=") || !fc.contains("eval=frame"), "compat mode must not use crop eval");
+        assert!(fc.contains("min(1,max(0.15"), "compat reveal uses min/max");
     }
 }
