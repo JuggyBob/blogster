@@ -45,10 +45,17 @@ pub struct Settings {
     /// as secret material.
     #[serde(default)]
     pub youtube_refresh_token: String,
+    /// Offer the portable-folder data-transfer wizard on first run.
+    #[serde(default = "default_true")]
+    pub transfer_prompt: bool,
 }
 
 fn default_site_url() -> String {
     "https://juggybob.github.io".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -69,6 +76,7 @@ impl Default for Settings {
             youtube_client_id: String::new(),
             youtube_client_secret: String::new(),
             youtube_refresh_token: String::new(),
+            transfer_prompt: true,
         }
     }
 }

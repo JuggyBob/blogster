@@ -239,6 +239,16 @@
       </div>
 
       <div class="settings-group">
+        <h4>Data transfer</h4>
+        <label class="field checkbox">
+          <input id="set-transfer-prompt" type="checkbox" />
+          <span>Ask on startup in a fresh copy</span>
+        </label>
+        <button type="button" id="btn-transfer-open" class="btn btn--ghost">Import from old portable folder…</button>
+        <p class="settings-note">Copies settings, connections, posts, drafts and temp files into this copy. Existing files are never overwritten.</p>
+      </div>
+
+      <div class="settings-group">
         <h4>YouTube upload</h4>
         <label class="field"><span>Google OAuth client ID</span><input id="set-yt-client-id" type="text" placeholder="xxxx.apps.googleusercontent.com" /></label>
         <label class="field"><span>Google OAuth client secret</span><input id="set-yt-client-secret" type="password" placeholder="GOCSPX-…" /></label>
@@ -304,6 +314,44 @@
       <div id="draft-list" class="draft-list"></div>
       <div class="modal__actions">
         <button id="btn-draft-later" class="btn btn--ghost">Decide later</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Data-transfer wizard: import an older portable folder -->
+  <div id="transfer-modal" class="modal-backdrop" hidden>
+    <div class="modal transfer-modal">
+      <h3 class="font-display">Bring your data with you</h3>
+
+      <div id="transfer-step-choose">
+        <p class="transfer-note">Copy settings, connections, posts, drafts and generated videos from an older Blogster folder into this copy.</p>
+        <p id="transfer-error" class="warning" hidden></p>
+        <div class="modal__actions transfer-actions">
+          <button id="btn-transfer-fresh" class="btn btn--ghost">Start fresh</button>
+          <button id="btn-transfer-browse" class="btn btn--accent">Choose old folder…</button>
+        </div>
+      </div>
+
+      <div id="transfer-step-preview" hidden>
+        <p class="transfer-path" id="transfer-path"></p>
+        <div id="transfer-categories" class="transfer-categories"></div>
+        <label class="publish-opt transfer-delete">
+          <input id="transfer-delete-old" type="checkbox" />
+          <span><b>Delete the old folder afterwards</b><small>Only after a fully verified copy with no skips or errors. Off = old folder kept as backup.</small></span>
+        </label>
+        <div class="modal__actions transfer-actions">
+          <button id="btn-transfer-back" class="btn btn--ghost">Back</button>
+          <button id="btn-transfer-copy" class="btn btn--accent">Copy selected</button>
+        </div>
+      </div>
+
+      <div id="transfer-step-progress" hidden>
+        <div class="transfer-bar"><div id="transfer-bar-fill"></div></div>
+        <p id="transfer-status" class="transfer-status">Starting…</p>
+        <div class="modal__actions transfer-actions">
+          <button id="btn-transfer-close-progress" class="btn btn--ghost" hidden>Close</button>
+          <button id="btn-transfer-done" class="btn btn--accent" hidden>Done</button>
+        </div>
       </div>
     </div>
   </div>

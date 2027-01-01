@@ -1023,6 +1023,7 @@ function fillSettingsForm() {
     ? 'Connected — uploads enabled.'
     : 'Not connected.';
   $$('.accent-swatch').forEach((b) => b.classList.toggle('is-active', b.dataset.color === settings.accent));
+  $('#set-transfer-prompt').checked = settings.transfer_prompt !== false;
   syncAllCSelects();
 }
 
@@ -1456,6 +1457,137 @@ async function offerDraftsOnStartup() {
     list.appendChild(row);
   });
   modal.hidden = false;
+}
+
+// ------------------------------------------------------------ data transfer
+let transferMode = 'first';
+let transferOldRoot = '';
+function fmtBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  return `${(n / 1024 ** 3).toFixed(2)} GB`;
+}
+function showTransferStep(step) {
+  ['choose', 'preview', 'progress'].forEach((s) => {
+    $('#transfer-step-' + s).hidden = s !== step;
+  });
+}
+function openTransferWizard(mode) {
+  transferMode = mode;
+  $('#btn-transfer-fresh').textContent = mode === 'first' ? 'Start fresh' : 'Cancel';
+  $('#transfer-error').hidden = true;
+  showTransferStep('choose');
+  $('#transfer-modal').hidden = false;
+}
+async function reloadAfterTransfer() {
+  try {
+    const boot2 = await invoke('bootstrap');
+    settings = boot2.settings;
+    portableRoot = boot2.root || portableRoot;
+    bootPythonPath = boot2.pythonPath || bootPythonPath;
+    siteRepo = boot2.siteRepo || siteRepo;
+    ghAuthed = !!(boot2.gh && boot2.gh.authed);
+    posts = boot2.posts || posts;
+    applySettings();
+    fillSettingsForm();
+    fillTagFilter();
+    renderPostList();
+    updateCounter();
+    $('#gh-banner').hidden = ghAuthed;
+  } catch (e) {
+    console.warn('reload after transfer failed', e);
+  }
+}
+async function transferBrowse() {
+  let picked = null;
+  try {
+    picked = await invoke('plugin:dialog|open', {
+      options: { multiple: false, directory: true },
+    });
+  } catch (e) {
+    toast(`Folder picker unavailable (${e})`, true);
+    return;
+  }
+  if (!picked) return;
+  transferOldRoot = typeof picked === 'string' ? picked : picked.path || '';
+  if (!transferOldRoot) return;
+  const errEl = $('#transfer-error');
+  try {
+    const scan = await invoke('transfer_scan', { oldRoot: transferOldRoot });
+    $('#transfer-path').textContent = scan.oldRoot;
+    const wrap = $('#transfer-categories');
+    wrap.innerHTML = '';
+    (scan.categories || []).forEach((cat) => {
+      const row = document.createElement('label');
+      row.className = 'transfer-cat' + (cat.exists ? '' : ' is-off');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = !!cat.exists && cat.defaultChecked;
+      cb.disabled = !cat.exists;
+      cb.dataset.key = cat.key;
+      const lab = document.createElement('span');
+      lab.className = 'transfer-cat__label';
+      lab.textContent = cat.label;
+      const meta = document.createElement('span');
+      meta.className = 'transfer-cat__meta';
+      meta.textContent = cat.exists ? `${cat.files} files · ${fmtBytes(cat.bytes)}` : 'not found';
+      row.append(cb, lab, meta);
+      wrap.appendChild(row);
+    });
+    $('#transfer-delete-old').checked = false;
+    errEl.hidden = true;
+    showTransferStep('preview');
+  } catch (e) {
+    errEl.textContent = String(e);
+    errEl.hidden = false;
+  }
+}
+async function transferStartCopy() {
+  const cats = $$('#transfer-categories input[type="checkbox"]:checked').map((i) => i.dataset.key);
+  if (!cats.length) {
+    toast('Nothing selected to copy.', true);
+    return;
+  }
+  showTransferStep('progress');
+  $('#btn-transfer-done').hidden = true;
+  $('#btn-transfer-close-progress').hidden = true;
+  $('#transfer-bar-fill').style.width = '0%';
+  $('#transfer-status').textContent = 'Starting…';
+  try {
+    await invoke('transfer_copy', {
+      oldRoot: transferOldRoot,
+      categories: cats,
+      deleteOld: $('#transfer-delete-old').checked,
+      overwriteConfig: transferMode === 'first',
+    });
+  } catch (e) {
+    $('#transfer-status').textContent = String(e);
+    $('#btn-transfer-close-progress').hidden = false;
+    return;
+  }
+  const timer = setInterval(async () => {
+    let p;
+    try {
+      p = await invoke('transfer_poll');
+    } catch {
+      return;
+    }
+    const pct =
+      p.totalBytes > 0
+        ? Math.min(100, Math.round((p.bytesDone / p.totalBytes) * 100))
+        : p.phase === 'done'
+          ? 100
+          : 0;
+    $('#transfer-bar-fill').style.width = pct + '%';
+    if (p.phase === 'running') {
+      $('#transfer-status').textContent = `${p.label || 'Copying'}… ${p.filesDone}/${p.totalFiles} files · ${fmtBytes(p.bytesDone)} / ${fmtBytes(p.totalBytes)}`;
+    } else if (p.phase === 'done' || p.phase === 'failed') {
+      clearInterval(timer);
+      $('#transfer-status').textContent = p.message || '';
+      $('#btn-transfer-done').hidden = false;
+    }
+  }, 600);
 }
 
 let publishing = false;
@@ -2028,8 +2160,30 @@ async function init() {
     $('#draft-modal').hidden = true;
   });
 
+  // Data-transfer wizard wiring
+  $('#btn-transfer-open').addEventListener('click', () => openTransferWizard('settings'));
+  $('#set-transfer-prompt').addEventListener('change', (e) => {
+    if (settings) { settings.transfer_prompt = e.target.checked; persistSettings(false); }
+  });
+  $('#btn-transfer-fresh').addEventListener('click', () => {
+    $('#transfer-modal').hidden = true;
+  });
+  $('#btn-transfer-browse').addEventListener('click', transferBrowse);
+  $('#btn-transfer-back').addEventListener('click', () => showTransferStep('choose'));
+  $('#btn-transfer-copy').addEventListener('click', transferStartCopy);
+  $('#btn-transfer-close-progress').addEventListener('click', () => {
+    $('#transfer-modal').hidden = true;
+  });
+  $('#btn-transfer-done').addEventListener('click', async () => {
+    $('#transfer-modal').hidden = true;
+    await reloadAfterTransfer();
+    if (transferMode === 'first') offerDraftsOnStartup();
+    else toast('Import complete — settings, posts and drafts are loaded.');
+  });
+
   resetEditor();
-  offerDraftsOnStartup();
+  if (boot.firstRun && settings.transfer_prompt !== false) openTransferWizard('first');
+  else offerDraftsOnStartup();
 }
 
 document.addEventListener('DOMContentLoaded', init);

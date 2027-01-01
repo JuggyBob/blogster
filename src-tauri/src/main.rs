@@ -28,10 +28,24 @@ struct GhLoginState {
     message: String,
 }
 
+#[derive(Clone, Default)]
+struct TransferState {
+    phase: String, // idle|running|done|failed
+    label: String,
+    files_done: u64,
+    total_files: u64,
+    bytes_done: u64,
+    total_bytes: u64,
+    skipped: u64,
+    errors: u64,
+    message: String,
+}
+
 #[derive(Clone)]
 struct AppState {
     paths: PortablePaths,
     gh_login: std::sync::Arc<std::sync::Mutex<GhLoginState>>,
+    transfer: std::sync::Arc<std::sync::Mutex<TransferState>>,
 }
 
 /// Hide console windows of spawned CLI tools when the parent is a GUI
@@ -106,6 +120,9 @@ fn prepare_cmd(program: &str, args: &[String], cwd: Option<&Path>) -> Command {
                 "PATH",
                 format!("{}{bin}{sep}{old}", "", bin = bin.display()),
             );
+            // Keep gh credentials inside the portable folder so they
+            // transfer between copies/machines with everything else.
+            cmd.env("GH_CONFIG_DIR", dir.join("settings").join("gh"));
         }
     }
     if let Some(dir) = cwd {
@@ -211,7 +228,8 @@ fn bootstrap(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, Str
     let settings = load_settings(paths);
     // First run: persist defaults so settings/config.json exists (and
     // later saves have something to overwrite) from the very start.
-    if !paths.config_path().exists() {
+    let first_run = !paths.config_path().exists();
+    if first_run {
         let _ = save_settings(paths, &settings);
     }
     let posts = list_posts(paths);
@@ -225,6 +243,7 @@ fn bootstrap(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, Str
         "tags": all_tags(&list_posts(paths)),
         "gh": gh,
         "pythonPath": resolved_python(paths, &settings),
+        "firstRun": first_run,
     }))
 }
 
@@ -628,6 +647,363 @@ fn rename_draft(
         std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
     }
     Ok(new_id)
+}
+
+// ------------------------------------------------------------- transfer
+// Copy a previous portable folder's user data (settings, posts,
+// drafts, temp incl. generated videos) into this copy. Never
+// overwrites existing target files (except a just-created default
+// config on first run, and the opt-in site-repo replacement).
+
+fn dir_stats(root: &Path) -> (u64, u64) {
+    let (mut files, mut bytes) = (0u64, 0u64);
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(meta) = e.metadata() {
+                    files += 1;
+                    bytes += meta.len();
+                }
+            }
+        }
+    }
+    (files, bytes)
+}
+
+fn machine_gh_config_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("GitHub CLI"))
+    } else if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
+        Some(PathBuf::from(x).join("gh"))
+    } else {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("gh"))
+    }
+}
+
+struct TransferCategory {
+    key: &'static str,
+    label: &'static str,
+    src: PathBuf,
+    dst: PathBuf,
+    default_checked: bool,
+    replace_target: bool,
+}
+
+#[tauri::command]
+fn transfer_scan(
+    state: tauri::State<'_, AppState>,
+    old_root: String,
+) -> Result<serde_json::Value, String> {
+    let paths = &state.paths;
+    let new_root = path_str(&paths.root);
+    if paths_overlap(&old_root, &new_root) {
+        return Err(
+            "That folder overlaps this Blogster copy — pick the older portable folder itself, not a parent or subfolder."
+                .to_string(),
+        );
+    }
+    let old = PathBuf::from(&old_root);
+    let looks_like_blogster = old.join("settings/config.json").is_file()
+        || old.join("data").is_dir()
+        || old.join("drafts").is_dir();
+    if !looks_like_blogster {
+        return Err(
+            "That folder doesn't look like a Blogster portable folder (no settings/data found inside)."
+                .to_string(),
+        );
+    }
+    let old_portable_gh = old.join("settings/gh");
+    let mut cats: Vec<TransferCategory> = vec![
+        TransferCategory { key: "settings", label: "Settings & connections", src: old.join("settings"), dst: paths.settings_dir.clone(), default_checked: true, replace_target: false },
+        TransferCategory { key: "data", label: "Posts archive (data)", src: old.join("data"), dst: paths.data_dir.clone(), default_checked: true, replace_target: false },
+        TransferCategory { key: "drafts", label: "Drafts", src: old.join("drafts"), dst: paths.drafts_dir.clone(), default_checked: true, replace_target: false },
+        TransferCategory { key: "posts", label: "Published sessions (posts)", src: old.join("posts"), dst: paths.posts_dir.clone(), default_checked: true, replace_target: false },
+        TransferCategory { key: "temp", label: "Temp files & generated videos", src: old.join("temp"), dst: paths.temp_dir.clone(), default_checked: true, replace_target: false },
+        TransferCategory { key: "mascot", label: "Mascot assets", src: old.join("assets/mascot"), dst: paths.assets_dir.join("mascot"), default_checked: true, replace_target: false },
+        TransferCategory { key: "siteRepo", label: "Site-repo clone (replace)", src: old.join("site-repo"), dst: paths.site_repo_dir.clone(), default_checked: false, replace_target: true },
+    ];
+    if !old_portable_gh.is_dir() {
+        if let Some(gh_dir) = machine_gh_config_dir() {
+            if gh_dir.is_dir() {
+                cats.push(TransferCategory {
+                    key: "ghConfig",
+                    label: "GitHub sign-in (machine config)",
+                    src: gh_dir,
+                    dst: paths.settings_dir.join("gh"),
+                    default_checked: true,
+                    replace_target: false,
+                });
+            }
+        }
+    }
+    let mut total_files = 0u64;
+    let mut total_bytes = 0u64;
+    let categories: Vec<serde_json::Value> = cats
+        .iter()
+        .map(|c| {
+            let exists = c.src.is_dir();
+            let (files, bytes) = if exists { dir_stats(&c.src) } else { (0, 0) };
+            total_files += files;
+            total_bytes += bytes;
+            serde_json::json!({
+                "key": c.key, "label": c.label, "exists": exists,
+                "files": files, "bytes": bytes, "defaultChecked": c.default_checked,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "oldRoot": old_root, "categories": categories,
+        "totalFiles": total_files, "totalBytes": total_bytes,
+    }))
+}
+
+fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    overwrite_config: bool,
+    state: &std::sync::Arc<std::sync::Mutex<TransferState>>,
+    label: &str,
+) -> (u64, u64, u64) {
+    let (mut copied, mut skipped, mut errors) = (0u64, 0u64, 0u64);
+    let mut stack = vec![src.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rel = dir.strip_prefix(src).unwrap_or(Path::new(""));
+        let target_dir = dst.join(rel);
+        let _ = std::fs::create_dir_all(&target_dir);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                let name = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let target = target_dir.join(&name);
+                let is_config =
+                    overwrite_config && rel == Path::new("") && name == "config.json";
+                if target.exists() && !is_config {
+                    skipped += 1;
+                } else {
+                    match std::fs::copy(&p, &target) {
+                        Ok(bytes) => {
+                            copied += 1;
+                            let mut st = state.lock().unwrap();
+                            st.files_done += 1;
+                            st.bytes_done += bytes;
+                            st.label = label.to_string();
+                            continue;
+                        }
+                        Err(_) => errors += 1,
+                    }
+                }
+                let mut st = state.lock().unwrap();
+                st.files_done += 1;
+                st.skipped = skipped;
+                st.errors = errors;
+                st.label = label.to_string();
+            }
+        }
+    }
+    (copied, skipped, errors)
+}
+
+fn fixup_config_paths(new_root: &Path, old_root: &str, site_repo_copied: bool) {
+    let cfg = new_root.join("settings/config.json");
+    let Ok(text) = std::fs::read_to_string(&cfg) else { return };
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let new_root_s = path_str(new_root);
+    let mut changed = false;
+    if let Some(obj) = v.as_object_mut() {
+        for key in ["site_repo_dir", "python_path", "tts_voice", "piper_path"] {
+            let Some(cur) = obj.get(key).and_then(|x| x.as_str()).map(|s| s.to_string()) else {
+                continue;
+            };
+            if cur.is_empty() {
+                continue;
+            }
+            let rewritten = rewrite_root_prefix(&cur, old_root, &new_root_s);
+            if rewritten != cur {
+                // Old site-repo path without copying the clone: fall
+                // back to this copy's bundled site-repo instead of
+                // pointing back at the old folder.
+                let value = if key == "site_repo_dir" && !site_repo_copied {
+                    String::new()
+                } else {
+                    rewritten
+                };
+                obj.insert(key.to_string(), serde_json::Value::String(value));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        if let Ok(text) = serde_json::to_string_pretty(&v) {
+            let _ = std::fs::write(&cfg, text);
+        }
+    }
+}
+
+#[tauri::command]
+async fn transfer_copy(
+    state: tauri::State<'_, AppState>,
+    old_root: String,
+    categories: Vec<String>,
+    delete_old: bool,
+    overwrite_config: bool,
+) -> Result<String, String> {
+    {
+        let st = state.transfer.lock().unwrap();
+        if st.phase == "running" {
+            return Ok("already-running".to_string());
+        }
+    }
+    let new_root_s = path_str(&state.paths.root);
+    if paths_overlap(&old_root, &new_root_s) {
+        return Err("Old and new folders overlap — refusing to copy.".to_string());
+    }
+    let old = PathBuf::from(&old_root);
+    let paths = state.paths.clone();
+    let shared = state.transfer.clone();
+    let new_root_s2 = new_root_s.clone();
+    std::thread::spawn(move || {
+        let set = |phase: &str, message: String| {
+            let mut st = shared.lock().unwrap();
+            st.phase = phase.to_string();
+            st.message = message;
+        };
+        let _ = paths.ensure_dirs();
+        // Rebuild category list with the same mapping as the scan.
+        let keys: Vec<&str> = categories.iter().map(|s| s.as_str()).collect();
+        let mut plan: Vec<(TransferCategory, String)> = Vec::new();
+        let push_cat = |key: &str, label: &'static str, src: PathBuf, dst: PathBuf, replace: bool, plan: &mut Vec<(TransferCategory, String)>| {
+            if keys.contains(&key) && src.is_dir() {
+                plan.push((
+                    TransferCategory {
+                        key: match key {
+                            "settings" => "settings",
+                            "data" => "data",
+                            "drafts" => "drafts",
+                            "posts" => "posts",
+                            "temp" => "temp",
+                            "mascot" => "mascot",
+                            "siteRepo" => "siteRepo",
+                            _ => "ghConfig",
+                        },
+                        label,
+                        src,
+                        dst,
+                        default_checked: true,
+                        replace_target: replace,
+                    },
+                    key.to_string(),
+                ));
+            }
+        };
+        push_cat("settings", "Settings & connections", old.join("settings"), paths.settings_dir.clone(), false, &mut plan);
+        push_cat("data", "Posts archive", old.join("data"), paths.data_dir.clone(), false, &mut plan);
+        push_cat("drafts", "Drafts", old.join("drafts"), paths.drafts_dir.clone(), false, &mut plan);
+        push_cat("posts", "Published sessions", old.join("posts"), paths.posts_dir.clone(), false, &mut plan);
+        push_cat("temp", "Temp files & videos", old.join("temp"), paths.temp_dir.clone(), false, &mut plan);
+        push_cat("mascot", "Mascot assets", old.join("assets/mascot"), paths.assets_dir.join("mascot"), false, &mut plan);
+        push_cat("siteRepo", "Site-repo clone", old.join("site-repo"), paths.site_repo_dir.clone(), true, &mut plan);
+        if keys.contains(&"ghConfig") {
+            if let Some(gh_dir) = machine_gh_config_dir() {
+                if gh_dir.is_dir() && !old.join("settings/gh").is_dir() {
+                    plan.push((
+                        TransferCategory {
+                            key: "ghConfig",
+                            label: "GitHub sign-in",
+                            src: gh_dir,
+                            dst: paths.settings_dir.join("gh"),
+                            default_checked: true,
+                            replace_target: false,
+                        },
+                        "ghConfig".to_string(),
+                    ));
+                }
+            }
+        }
+
+        let (mut total_files, mut total_bytes) = (0u64, 0u64);
+        for (cat, _) in &plan {
+            let (f, b) = dir_stats(&cat.src);
+            total_files += f;
+            total_bytes += b;
+        }
+        {
+            let mut st = shared.lock().unwrap();
+            *st = TransferState {
+                phase: "running".to_string(),
+                label: String::new(),
+                files_done: 0,
+                total_files,
+                bytes_done: 0,
+                total_bytes,
+                skipped: 0,
+                errors: 0,
+                message: String::new(),
+            };
+        }
+
+        let site_repo_copied = plan.iter().any(|(_, k)| k == "siteRepo");
+        let (mut tot_copied, mut tot_skipped, mut tot_errors) = (0u64, 0u64, 0u64);
+        for (cat, key) in &plan {
+            if cat.replace_target && cat.dst.exists() {
+                let _ = std::fs::remove_dir_all(&cat.dst);
+            }
+            let allow_overwrite = overwrite_config && key == "settings";
+            let (copied, skipped, errors) =
+                copy_tree(&cat.src, &cat.dst, allow_overwrite, &shared, cat.label);
+            tot_copied += copied;
+            tot_skipped += skipped;
+            tot_errors += errors;
+        }
+        {
+            let mut st = shared.lock().unwrap();
+            st.skipped = tot_skipped;
+            st.errors = tot_errors;
+        }
+        fixup_config_paths(&paths.root, &old_root, site_repo_copied);
+
+        let mut message = format!(
+            "Copied {tot_copied} files · {tot_skipped} skipped (already here) · {tot_errors} errors."
+        );
+        if delete_old && tot_errors == 0 && tot_skipped == 0 {
+            match std::fs::remove_dir_all(&old) {
+                Ok(()) => message.push_str(" Old folder deleted."),
+                Err(e) => message.push_str(&format!(" Old folder could not be deleted: {e}")),
+            }
+        } else if delete_old {
+            message.push_str(" Old folder kept (some files were skipped or failed — nothing was lost).");
+        }
+        let _ = new_root_s2;
+        set(if tot_errors > 0 { "failed" } else { "done" }, message);
+    });
+    Ok("started".to_string())
+}
+
+#[tauri::command]
+fn transfer_poll(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let st = state.transfer.lock().unwrap();
+    Ok(serde_json::json!({
+        "phase": if st.phase.is_empty() { "idle" } else { &st.phase },
+        "label": st.label,
+        "filesDone": st.files_done,
+        "totalFiles": st.total_files,
+        "bytesDone": st.bytes_done,
+        "totalBytes": st.total_bytes,
+        "skipped": st.skipped,
+        "errors": st.errors,
+        "message": st.message,
+    }))
 }
 
 /// Read a local image as a data URL for in-app previews.
@@ -1742,6 +2118,7 @@ fn main() {
         .manage(AppState {
             paths,
             gh_login: std::sync::Arc::new(std::sync::Mutex::new(GhLoginState::default())),
+            transfer: std::sync::Arc::new(std::sync::Mutex::new(TransferState::default())),
         })
         .setup(move |app| {
             // (window creation below)
@@ -1774,6 +2151,9 @@ fn main() {
             save_draft,
             delete_draft,
             rename_draft,
+            transfer_scan,
+            transfer_copy,
+            transfer_poll,
             read_image_data_url,
             publish_post,
             delete_post_cmd,

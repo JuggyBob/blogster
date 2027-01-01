@@ -300,6 +300,45 @@ pub fn referenced_site_images(body: &str, slug: &str) -> Vec<String> {
     out
 }
 
+fn normalize_pathseps(s: &str) -> String {
+    s.replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+/// True when either path equals the other or contains it (separator
+/// and case-insensitive, for Windows-style paths). Used to make sure
+/// a data-transfer source/destination pair can never overlap.
+pub fn paths_overlap(a: &str, b: &str) -> bool {
+    let a = normalize_pathseps(a).to_lowercase();
+    let b = normalize_pathseps(b).to_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+}
+
+/// Rewrite an absolute path rooted at `old_root` onto `new_root`
+/// (prefix boundary must be a separator). Non-matching paths are
+/// returned unchanged. Case-insensitive prefix match (Windows), but
+/// the returned suffix keeps its original casing.
+pub fn rewrite_root_prefix(path: &str, old_root: &str, new_root: &str) -> String {
+    let old = old_root.trim_end_matches(['\\', '/']);
+    if old.is_empty() || path.len() < old.len() {
+        return path.to_string();
+    }
+    if !path[..old.len()].eq_ignore_ascii_case(old) {
+        return path.to_string();
+    }
+    let rest = &path[old.len()..];
+    if rest.is_empty() {
+        return new_root.to_string();
+    }
+    if rest.starts_with('\\') || rest.starts_with('/') {
+        format!("{}{rest}", new_root.trim_end_matches(['\\', '/']))
+    } else {
+        path.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +452,33 @@ mod tests {
             vec!["inline-1.webp".to_string(), "hero-2.webp".to_string()]
         );
         assert!(referenced_site_images("no images here", "my-post").is_empty());
+    }
+
+    #[test]
+    fn transfer_path_helpers() {
+        assert!(paths_overlap(r"C:\Blogster", r"c:\blogster"));
+        assert!(paths_overlap(r"C:\Blogster\old", r"C:\Blogster"));
+        assert!(paths_overlap("C:/Blogster", r"C:\Blogster\new"));
+        assert!(!paths_overlap(r"C:\Blogster\old", r"C:\Blogster\new"));
+        assert!(!paths_overlap(r"C:\Blogster2", r"C:\Blogster"));
+
+        assert_eq!(
+            rewrite_root_prefix(r"C:\old\site-repo", r"C:\old", r"D:\new"),
+            r"D:\new\site-repo"
+        );
+        assert_eq!(
+            rewrite_root_prefix(r"c:\OLD\site-repo", r"C:\old", r"D:\new"),
+            r"D:\new\site-repo"
+        );
+        assert_eq!(
+            rewrite_root_prefix(r"C:\other\thing", r"C:\old", r"D:\new"),
+            r"C:\other\thing"
+        );
+        assert_eq!(
+            rewrite_root_prefix(r"C:\oldSalt\file", r"C:\old", r"D:\new"),
+            r"C:\oldSalt\file"
+        );
+        assert_eq!(rewrite_root_prefix("python", r"C:\old", r"D:\new"), "python");
     }
 
     #[test]

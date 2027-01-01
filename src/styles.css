@@ -125,6 +125,37 @@ select option { color: var(--ink); background: var(--bg-raised); }
 .field-hint { display: block; margin-top: 0.35rem; color: var(--faint); font-size: 0.78rem; line-height: 1.45; }
 .field-hint code { font-family: var(--font-mono); }
 
+/* ---------- data-transfer wizard ---------- */
+.transfer-modal { max-width: 34rem; }
+.transfer-note { color: var(--muted); line-height: 1.55; margin-top: 0.4rem; }
+.transfer-actions { flex-wrap: nowrap; }
+.transfer-actions .btn { white-space: nowrap; }
+.transfer-path {
+  font-family: var(--font-mono); font-size: 0.78rem; color: var(--faint);
+  word-break: break-all; margin-top: 0.4rem;
+}
+.transfer-categories { display: flex; flex-direction: column; gap: 0.45rem; margin-top: 0.8rem; }
+.transfer-cat {
+  display: flex; align-items: center; gap: 0.65rem;
+  border: 1px solid var(--line); border-radius: 10px;
+  padding: 0.55rem 0.8rem; background: var(--bg-sunken); cursor: pointer;
+}
+.transfer-cat input { width: auto; accent-color: var(--accent); }
+.transfer-cat__label { flex: 1; min-width: 0; font-size: 0.92rem; }
+.transfer-cat__meta { font-family: var(--font-mono); font-size: 0.75rem; color: var(--faint); white-space: nowrap; }
+.transfer-cat.is-off { opacity: 0.45; cursor: default; }
+.transfer-delete { margin-top: 0.8rem; }
+.transfer-bar {
+  height: 0.65rem; border-radius: 999px; margin-top: 1rem;
+  background: var(--bg-sunken); border: 1px solid var(--line); overflow: hidden;
+}
+#transfer-bar-fill {
+  height: 100%; width: 0%;
+  background: var(--accent);
+  transition: width 220ms var(--ease);
+}
+.transfer-status { color: var(--muted); font-size: 0.9rem; line-height: 1.55; margin-top: 0.7rem; min-height: 2.6em; }
+
 /* ---------- drafts prompt ---------- */
 .draft-list { display: flex; flex-direction: column; gap: 0.6rem; margin-top: 0.8rem; }
 .draft-row {
