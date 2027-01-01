@@ -137,6 +137,9 @@ select option { color: var(--ink); background: var(--bg-raised); }
 .draft-row__meta { display: block; color: var(--faint); font-size: 0.78rem; font-family: var(--font-mono); margin-top: 0.15rem; }
 textarea { resize: vertical; line-height: 1.55; }
 ::selection { background: var(--accent); color: #fff; }
+/* Author display rules on classes must never override the hidden
+   attribute (banner/toolbar/expand-button/modal visibility). */
+[hidden] { display: none !important; }
 
 #app { display: flex; height: 100vh; }
 
@@ -325,40 +328,56 @@ body.sidebar-collapsed #sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
    renders {{youtube:ID}} tokens as fixed-width chips (23ch = the
    token's own length, so following text never shifts). The textarea
    text itself is transparent; the caret stays visible. */
-.editor-highlight {
-  position: absolute; inset: 1px; z-index: 1;
-  margin: 0; overflow: hidden; pointer-events: none;
-  padding: 0.55rem 0.8rem;
-  font-family: var(--font-mono); font-size: 0.92rem; line-height: 1.55;
-  white-space: pre-wrap; word-wrap: break-word;
-  color: var(--ink);
+/* WYSIWYG editor (contenteditable): real DOM formatting, so the
+   caret always sits exactly where the text is. */
+.editor-editable {
+  min-height: 24rem; max-height: 62vh; overflow-y: auto;
+  background: var(--bg-raised); color: var(--ink);
+  border: 1px solid var(--btn-line); border-top: 0;
+  border-radius: 0 0 10px 10px;
+  padding: 0.9rem 1rem;
+  font-family: var(--font-mono); font-size: 0.95rem; line-height: 1.6;
+  outline: none; caret-color: var(--ink-strong);
+  word-wrap: break-word;
 }
-.editor-wrap textarea {
-  position: relative; z-index: 2;
-  border-radius: 0 0 10px 10px; font-family: var(--font-mono); font-size: 0.92rem;
-  background: transparent; color: transparent; caret-color: var(--ink-strong);
+.editor-editable:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.editor-editable:empty::before {
+  content: attr(data-placeholder); color: var(--faint); pointer-events: none;
 }
-.editor-wrap textarea::placeholder { color: var(--faint); }
-.yt-chip {
-  display: inline-block; box-sizing: border-box;
-  width: 23ch; height: 1.3em; line-height: 1.3em;
-  padding: 0 0.4ch;
-  border: 1px solid rgba(255, 51, 85, 0.55); border-radius: 6px;
-  background: rgba(255, 51, 85, 0.16);
-  overflow: hidden; white-space: nowrap; vertical-align: -0.28em;
+.editor-editable p { margin: 0 0 1em; }
+.editor-editable h1 { font-family: var(--font-display); font-size: 1.6rem; line-height: 1.2; margin: 1.1em 0 0.6em; color: var(--ink-strong); }
+.editor-editable h2 { font-family: var(--font-display); font-size: 1.35rem; line-height: 1.25; margin: 1.2em 0 0.6em; color: var(--ink-strong); }
+.editor-editable h3 { font-family: var(--font-display); font-size: 1.15rem; margin: 1.1em 0 0.5em; color: var(--ink-strong); }
+.editor-editable h4, .editor-editable h5, .editor-editable h6 { font-family: var(--font-display); margin: 1em 0 0.5em; color: var(--ink-strong); }
+.editor-editable blockquote {
+  border-left: 3px solid var(--accent); padding-left: 1rem;
+  margin: 0 0 1em 0.25rem; font-style: italic; color: var(--muted);
 }
-.yt-chip svg { vertical-align: -0.12em; margin-right: 0.35ch; }
-.yt-chip__title { overflow: hidden; text-overflow: ellipsis; }
-.yt-chip--editing { border-style: dashed; color: var(--muted); width: auto; max-width: 23ch; }
-/* Editor overlay markdown (color/weight/style only — no metric changes) */
-.editor-highlight .md-h { color: var(--accent-ink); font-weight: 700; }
-.editor-highlight .md-hc { color: var(--ink-strong); font-weight: 700; }
-.editor-highlight .md-quote { font-style: italic; color: var(--muted); }
-.editor-highlight .md-quote-marker { color: var(--accent); font-weight: 700; }
-.editor-highlight .md-list-marker { color: var(--accent-ink); }
-.editor-highlight .md-code { background: var(--bg-sunken); color: var(--accent-ink); }
-.editor-highlight .md-link { color: var(--accent-ink); text-decoration: underline; }
-.editor-highlight .md-link-url { color: var(--faint); }
+.editor-editable blockquote p { margin: 0; }
+.editor-editable ul, .editor-editable ol { padding-left: 1.6rem; margin: 0 0 1em; }
+.editor-editable li { margin: 0.2em 0; }
+.editor-editable pre {
+  background: var(--bg-sunken); border: 1px solid var(--line);
+  border-radius: 8px; padding: 0.8rem; overflow-x: auto;
+  font-family: var(--font-mono); font-size: 0.85em; margin: 0 0 1em;
+}
+.editor-editable code { font-family: var(--font-mono); background: var(--bg-sunken); padding: 0.1em 0.3em; border-radius: 4px; }
+.editor-editable pre code { background: none; padding: 0; }
+.editor-editable a { color: var(--accent-ink); text-decoration: underline; }
+.editor-editable img {
+  max-width: 100%; height: auto; display: block;
+  border: 1px solid var(--line); border-radius: 10px; margin: 0.5em auto;
+}
+.editor-editable hr { border: 0; border-top: 1px solid var(--line); margin: 1.5em 0; }
+.yt-chip-block {
+  display: flex; align-items: center; gap: 0.5rem;
+  background: rgba(255, 51, 85, 0.14); border: 1px solid rgba(255, 51, 85, 0.55);
+  border-radius: 8px; padding: 0.45rem 0.8rem; margin: 0.8em 0;
+  font-family: var(--font-mono); font-size: 0.85rem; color: var(--ink);
+  cursor: default; user-select: none;
+}
+.yt-chip-block svg { flex: 0 0 auto; }
+.yt-chip-block__title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .float-toolbar {
   position: absolute; z-index: 40;
   display: flex; gap: 0.25rem;

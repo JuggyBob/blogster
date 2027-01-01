@@ -90,11 +90,7 @@ fn resolved_python(paths: &PortablePaths, settings: &Settings) -> String {
     }
 }
 
-fn run_output(
-    program: &str,
-    args: &[String],
-    cwd: Option<&Path>,
-) -> Result<std::process::Output, String> {
+fn prepare_cmd(program: &str, args: &[String], cwd: Option<&Path>) -> Command {
     let mut cmd = Command::new(program);
     no_window(&mut cmd);
     cmd.args(args);
@@ -116,8 +112,79 @@ fn run_output(
         cmd.current_dir(dir);
     }
     cmd.stdin(Stdio::null());
-    cmd.output().map_err(|e| {
+    cmd
+}
+
+fn run_output(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+) -> Result<std::process::Output, String> {
+    prepare_cmd(program, args, cwd).output().map_err(|e| {
         format!("Could not run `{program}`: {e}. Is it installed (or placed in Blogster/bin/)?")
+    })
+}
+
+/// Like `run_output`, but kills the child after `timeout_secs` so a
+/// wedged encoder/TTS can never hang the app forever.
+fn run_output_timeout(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout_secs: u64,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    let mut cmd = prepare_cmd(program, args, cwd);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| {
+        format!("Could not run `{program}`: {e}. Is it installed (or placed in Blogster/bin/)?")
+    })?;
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    if let Some(mut so) = child.stdout.take() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = so.read_to_end(&mut buf);
+            let _ = tx.send((true, buf));
+        });
+    }
+    if let Some(mut se) = child.stderr.take() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = se.read_to_end(&mut buf);
+            let _ = tx.send((false, buf));
+        });
+    }
+    drop(tx);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("`{program}` timed out after {timeout_secs}s"));
+            }
+            Err(e) => return Err(format!("Could not run `{program}`: {e}")),
+        }
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    for (is_out, buf) in rx {
+        if is_out {
+            stdout = buf;
+        } else {
+            stderr = buf;
+        }
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
     })
 }
 
@@ -822,7 +889,26 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
     // 2) WebP conversions into the site repo.
     let img_dir = site_repo.join("public/img/announcements").join(&slug);
     let mut existing_img_files: Vec<String> = Vec::new();
+    // Snapshot existing inline images before the wipe: edit-publishes
+    // must not delete body-referenced images the editor didn't
+    // re-register as new uploads (they're referenced by site path).
+    let preserve_dir = temp_dir.join(".preserve-inline");
+    let _ = std::fs::remove_dir_all(&preserve_dir);
     if img_dir.exists() {
+        if let Ok(entries) = std::fs::read_dir(&img_dir) {
+            let _ = std::fs::create_dir_all(&preserve_dir);
+            for e in entries.flatten() {
+                let p = e.path();
+                let name = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                if name.starts_with("inline-") && p.is_file() {
+                    let _ = std::fs::copy(&p, preserve_dir.join(&name));
+                }
+            }
+        }
         collect_files_recursive(
             &img_dir,
             &format!("public/img/announcements/{slug}"),
@@ -858,6 +944,25 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
     }
     if body.contains("blogster-inline://") {
         return Err("An inline image is referenced in the text but was not attached. Remove the marker or insert the image again.".into());
+    }
+    // Restore pre-existing inline images still referenced in the body
+    // but not re-uploaded this time (e.g. site paths from an earlier
+    // publish of this post being edited).
+    let mut restored_inline: Vec<String> = Vec::new();
+    {
+        let fresh: Vec<String> = (0..payload.inline_files.len())
+            .map(|i| format!("inline-{}.webp", i + 1))
+            .collect();
+        for name in referenced_site_images(&body, &slug) {
+            if fresh.contains(&name) {
+                continue;
+            }
+            let src = preserve_dir.join(&name);
+            if src.is_file() {
+                let _ = std::fs::copy(&src, img_dir.join(&name));
+                restored_inline.push(name);
+            }
+        }
     }
     // Local copy keeps {{youtube:…}} tokens (editor chips); the site
     // copy gets click-to-play embed HTML expanded in their place.
@@ -954,7 +1059,11 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
                 .map(|m| m.video_status.clone())
                 .unwrap_or_else(|| "skipped".into())
         } else {
-            "pending".into()
+            // NOT "pending": generate_video_start refuses to start when
+            // status is already pending (that made the starter block
+            // itself and the UI poll "rendering" forever). The video
+            // thread flips none -> pending when it actually starts.
+            "none".into()
         },
         video_path: existing.as_ref().and_then(|m| m.video_path.clone()),
         video_error: None,
@@ -990,6 +1099,13 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
             img_dir.join(&name),
         ));
         new_img_names.push(name);
+    }
+    for name in &restored_inline {
+        upserts.push((
+            format!("public/img/announcements/{slug}/{name}"),
+            img_dir.join(name),
+        ));
+        new_img_names.push(name.clone());
     }
     let deletions: Vec<String> = existing_img_files
         .iter()
@@ -1271,6 +1387,11 @@ fn run_tts(
         }
         let mut piper_cmd = Command::new(&piper_bin);
         no_window(&mut piper_cmd);
+        // Piper resolves espeak-ng-data relative to its own folder;
+        // run it from there so bundled layouts work regardless of CWD.
+        if let Some(parent) = piper_bin.parent() {
+            piper_cmd.current_dir(parent);
+        }
         let mut child = match piper_cmd
             .args([
                 "--model",
@@ -1292,6 +1413,25 @@ fn run_tts(
         use std::io::Write;
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(script.as_bytes());
+        }
+        // Poll with a deadline so a wedged piper can't hang generation.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    errors.push("Piper timed out after 180s".into());
+                    return None;
+                }
+                Err(e) => {
+                    errors.push(format!("Piper error: {e}"));
+                    return None;
+                }
+            }
         }
         match child.wait_with_output() {
             Ok(o) if o.status.success() && audio_out.exists() => Some(audio_out.to_path_buf()),
@@ -1392,6 +1532,45 @@ fn generate_video_impl(paths: &PortablePaths, slug: &str) -> Result<(), String> 
         }
         heroes.sort();
 
+        // No hero images: synthesize a vivid gradient backdrop frame
+        // (the renderer's blur-drift/zoom keeps it moving) instead of
+        // a flat dark color.
+        if heroes.is_empty() {
+            let bg = temp_dir.join("bg-gradient.png");
+            let ffmpeg_bin = tool_path(paths, "ffmpeg");
+            let seed = slug
+                .bytes()
+                .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+            let palettes: [[&str; 4]; 4] = [
+                ["0x1a1033", "0x0b2a4a", "0x3d0c4e", "0x07332f"],
+                ["0x2b1055", "0x7597de", "0xff3cac", "0x2a1a5e"],
+                ["0x0f2027", "0x203a43", "0x2c5364", "0x0b486b"],
+                ["0x141e30", "0x243b55", "0x1d3557", "0x457b9d"],
+            ];
+            let pal = palettes[(seed as usize) % palettes.len()];
+            let grat = format!(
+                "gradients=s=1080x1920:r=1:d=1:c0={}:c1={}:c2={}:c3={}:nb_colors=4",
+                pal[0], pal[1], pal[2], pal[3]
+            );
+            let _ = run_output(
+                &ffmpeg_bin,
+                &[
+                    "-y".into(),
+                    "-f".into(),
+                    "lavfi".into(),
+                    "-i".into(),
+                    grat,
+                    "-frames:v".into(),
+                    "1".into(),
+                    path_str(&bg),
+                ],
+                None,
+            );
+            if bg.is_file() {
+                heroes.push(bg);
+            }
+        }
+
         // Mascot poses (one per sentence, cycling).
         let mut poses: Vec<(String, f64, f64)> = Vec::new();
         if settings.mascot_enabled {
@@ -1427,7 +1606,7 @@ fn generate_video_impl(paths: &PortablePaths, slug: &str) -> Result<(), String> 
             output_path: path_str(&output),
         };
         let ffmpeg = tool_path(paths, "ffmpeg");
-        let out = run_output(&ffmpeg, &build_ffmpeg_args(&params), None)?;
+        let out = run_output_timeout(&ffmpeg, &build_ffmpeg_args(&params), None, 900)?;
         if !out.status.success() || !output.exists() {
             return Err(format!(
                 "ffmpeg render failed:\n{}",
@@ -1480,7 +1659,25 @@ fn generate_video_start(state: tauri::State<'_, AppState>, slug: String) -> Resu
         }
     }
     std::thread::spawn(move || {
-        let _ = generate_video_impl(&paths, &slug);
+        // Never leave status stuck at "pending": even a panic must land
+        // as "failed" with a message the UI can show.
+        let paths2 = paths.clone();
+        let slug2 = slug.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            generate_video_impl(&paths2, &slug2)
+        }));
+        if res.is_err() {
+            if let Some(mut meta) = load_post_meta(&paths, &slug) {
+                meta.video_status = "failed".into();
+                meta.video_error =
+                    Some("Video generation crashed internally. Reopening the post and retrying usually works; if it persists, report the post title.".into());
+                let _ = save_post_local(
+                    &paths,
+                    &meta,
+                    &load_post_body(&paths, &slug).unwrap_or_default(),
+                );
+            }
+        }
     });
     Ok(())
 }

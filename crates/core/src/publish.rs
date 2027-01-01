@@ -278,6 +278,28 @@ pub fn expand_youtube_tokens(
     Ok(joined)
 }
 
+/// File names of site images already referenced in a post body, e.g.
+/// `inline-1.webp` from `/img/announcements/<slug>/inline-1.webp`.
+/// Used on edit-publish so pre-existing inline images survive even
+/// when the editor did not re-register them as new uploads.
+pub fn referenced_site_images(body: &str, slug: &str) -> Vec<String> {
+    let needle = format!("/img/announcements/{slug}/");
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = body;
+    while let Some(pos) = rest.find(&needle) {
+        let after = &rest[pos + needle.len()..];
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+            .collect();
+        if name.contains('.') && !out.contains(&name) {
+            out.push(name);
+        }
+        rest = &rest[pos + needle.len()..];
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,6 +400,19 @@ mod tests {
         // Untitled videos fall back gracefully.
         let out2 = expand_youtube_tokens("{{youtube:aqz-KE-bpKQ}}", &titles).unwrap();
         assert!(out2.contains("YouTube video"));
+    }
+
+    #[test]
+    fn referenced_site_images_parsing() {
+        let body = "a ![x](/img/announcements/my-post/inline-1.webp) b \
+                    ![y](/img/announcements/my-post/hero-2.webp) \
+                    dup /img/announcements/my-post/inline-1.webp \
+                    other /img/announcements/other-post/inline-9.webp";
+        assert_eq!(
+            referenced_site_images(body, "my-post"),
+            vec!["inline-1.webp".to_string(), "hero-2.webp".to_string()]
+        );
+        assert!(referenced_site_images("no images here", "my-post").is_empty());
     }
 
     #[test]

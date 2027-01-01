@@ -42,6 +42,7 @@ let inlineFiles = new Map(); // token -> {path,name}
 let ytTitles = {}; // videoId -> title (chip + embed labels)
 let ghAuthed = false;
 let currentDraftId = null;
+let bodyMarkdown = '';
 let draftDirty = false;
 let draftSaveTimer = 0;
 let portableRoot = '';
@@ -314,134 +315,330 @@ function addTag(raw) {
 }
 
 // ------------------------------------------------------------ markdown helpers
+// WYSIWYG editor: a contenteditable DOM is the editing surface;
+// `bodyMarkdown` (the stored Markdown source) is re-serialized from
+// the DOM on every edit. Formatting uses native execCommand toggles,
+// so bold/italic/lists/quote behave exactly like a normal rich-text
+// editor (no raw markers to manage, selections toggle off).
+function editorEl() {
+  return $('#f-body-edit');
+}
+function closestEditorBlock(node) {
+  const ed = editorEl();
+  let n = node && node.nodeType === 3 ? node.parentElement : node;
+  while (n && n.parentNode !== ed) n = n.parentNode;
+  return n && n.parentNode === ed ? n : null;
+}
+function ytChipHtml(id, title) {
+  const t = escapeHtml(title || 'YouTube video');
+  return (
+    `<div class="yt-chip-block" contenteditable="false" data-video-id="${id}" title="YouTube: ${t}">` +
+    `${YT_PLAY_SVG}<span class="yt-chip-block__title">${t}</span></div>`
+  );
+}
+function serializeInline(node) {
+  if (node.nodeType === 3) return node.textContent;
+  if (node.nodeType !== 1) return '';
+  if (node.classList?.contains('yt-chip-block')) {
+    return `{{youtube:${node.dataset?.videoId || ''}}}`;
+  }
+  const tag = node.tagName;
+  const inner = [...node.childNodes].map(serializeInline).join('');
+  switch (tag) {
+    case 'STRONG':
+    case 'B':
+      return `**${inner}**`;
+    case 'EM':
+    case 'I':
+      return `*${inner}*`;
+    case 'CODE':
+      return '`' + inner + '`';
+    case 'A':
+      return `[${inner}](${node.getAttribute('href') || ''})`;
+    case 'BR':
+      return '\n';
+    case 'IMG': {
+      const alt = node.getAttribute('alt') || '';
+      const tok = node.dataset?.token;
+      if (tok) return `![${alt}](blogster-inline://${tok})`;
+      const sp = node.dataset?.srcPath || node.getAttribute('src') || '';
+      return `![${alt}](${sp})`;
+    }
+    default:
+      return inner;
+  }
+}
+const serializeInlineChildren = (node) => [...node.childNodes].map(serializeInline).join('');
+function serializeBlock(node) {
+  if (node.nodeType === 3) {
+    const t = node.textContent.trim();
+    return t ? [t] : [];
+  }
+  if (node.nodeType !== 1) return [];
+  if (node.classList?.contains('yt-chip-block')) {
+    return [`{{youtube:${node.dataset?.videoId || ''}}}`];
+  }
+  const tag = node.tagName;
+  if (tag === 'PRE') {
+    return ['```\n' + node.textContent.replace(/\n$/, '') + '\n```'];
+  }
+  if (/^H[1-6]$/.test(tag)) {
+    return ['#'.repeat(+tag[1]) + ' ' + serializeInlineChildren(node).trim()];
+  }
+  if (tag === 'BLOCKQUOTE') {
+    const txt = serializeInlineChildren(node).trim();
+    return [txt.split('\n').map((l) => (l.trim() ? `> ${l}` : '>')).join('\n')];
+  }
+  if (tag === 'UL' || tag === 'OL') {
+    const items = [...node.querySelectorAll(':scope > li')].map((li, i) =>
+      (tag === 'OL' ? `${i + 1}. ` : '- ') + serializeInlineChildren(li).trim()
+    );
+    return [items.join('\n')];
+  }
+  if (tag === 'HR') return ['---'];
+  const t = serializeInlineChildren(node).trim();
+  return t ? [t] : [];
+}
+function serializeEditor() {
+  const ed = editorEl();
+  if (!ed) return bodyMarkdown || '';
+  const blocks = [];
+  for (const child of ed.childNodes) blocks.push(...serializeBlock(child));
+  return blocks.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+function refreshBodyMarkdown() {
+  bodyMarkdown = serializeEditor();
+  return bodyMarkdown;
+}
+function markdownToEditorHtml(md, resolveImg) {
+  const lines = (md || '').split('\n');
+  let html = '';
+  let i = 0;
+  let para = [];
+  const flushPara = () => {
+    if (para.length) {
+      html += `<p>${renderInline(para.join(' '))}</p>`;
+      para = [];
+    }
+  };
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^```/.test(line)) {
+      flushPara();
+      const buf = [];
+      i++;
+      while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
+      i++;
+      html += `<pre>${escapeHtml(buf.join('\n'))}</pre>`;
+      continue;
+    }
+    const yt = line.match(/^\{\{youtube:([A-Za-z0-9_-]{11})\}\}$/);
+    if (yt) {
+      flushPara();
+      html += ytChipHtml(yt[1], ytTitles[yt[1]] || '');
+      i++;
+      continue;
+    }
+    const img = line.match(/!\[([^\]]*)\]\(([^)\s]+)\)/);
+    if (img) {
+      flushPara();
+      const orig = img[2];
+      const isToken = orig.startsWith('blogster-inline://');
+      const tok = isToken ? orig.slice('blogster-inline://'.length) : '';
+      const src = resolveImg ? resolveImg(orig) : orig;
+      html +=
+        `<p><img src="${escapeHtml(src)}" alt="${escapeHtml(img[1])}"` +
+        (isToken ? ` data-token="${escapeHtml(tok)}"` : ` data-src-path="${escapeHtml(orig)}"`) +
+        `></p>`;
+      i++;
+      continue;
+    }
+    const h = line.match(/^(#{1,6})\s+(.*)$/);
+    if (h) {
+      flushPara();
+      html += `<h${h[1].length}>${renderInline(h[2])}</h${h[1].length}>`;
+      i++;
+      continue;
+    }
+    if (/^\s*(---|\*\*\*|___)\s*$/.test(line)) {
+      flushPara();
+      html += '<hr>';
+      i++;
+      continue;
+    }
+    if (/^\s*>\s?/.test(line)) {
+      flushPara();
+      const buf = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i]))
+        buf.push(lines[i++].replace(/^\s*>\s?/, ''));
+      html += `<blockquote><p>${renderInline(buf.join('<br>'))}</p></blockquote>`;
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      flushPara();
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i]))
+        items.push(`<li>${renderInline(lines[i++].replace(/^\s*[-*]\s+/, ''))}</li>`);
+      html += `<ul>${items.join('')}</ul>`;
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      flushPara();
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i]))
+        items.push(`<li>${renderInline(lines[i++].replace(/^\s*\d+\.\s+/, ''))}</li>`);
+      html += `<ol>${items.join('')}</ol>`;
+      continue;
+    }
+    if (line.trim() === '') {
+      flushPara();
+      i++;
+      continue;
+    }
+    para.push(line.trim());
+    i++;
+  }
+  flushPara();
+  return html;
+}
+async function setBodyMarkdown(md) {
+  const ed = editorEl();
+  if (!ed) return;
+  md = md || '';
+  const srcs = [...md.matchAll(/!\[[^\]]*\]\(([^)\s]+)\)/g)].map((m) => m[1]);
+  const resolved = {};
+  for (const src of new Set(srcs)) {
+    try {
+      if (src.startsWith('blogster-inline://')) {
+        const token = src.slice('blogster-inline://'.length);
+        const f = inlineFiles.get(token);
+        if (f) resolved[src] = await invoke('read_image_data_url', { path: f.path });
+      } else if (src.startsWith('/')) {
+        resolved[src] = await dataUrlForSitePath(src);
+      } else {
+        resolved[src] = src;
+      }
+    } catch {
+      resolved[src] = src;
+    }
+  }
+  for (const m of md.matchAll(/\{\{youtube:([A-Za-z0-9_-]{11})\}\}/g)) {
+    if (!(m[1] in ytTitles)) await fetchYtTitle(m[1]);
+  }
+  ed.innerHTML = markdownToEditorHtml(md, (s) => resolved[s] || s);
+  bodyMarkdown = md;
+}
+function toggleInlineCode() {
+  const ed = editorEl();
+  const sel = getSelection();
+  if (!sel.rangeCount) return;
+  const range = sel.getRangeAt(0);
+  const parentEl = range.startContainer.parentElement;
+  const codeEl = parentEl?.closest?.('code');
+  if (codeEl && ed.contains(codeEl) && codeEl.parentElement?.tagName !== 'PRE') {
+    const parent = codeEl.parentNode;
+    while (codeEl.firstChild) parent.insertBefore(codeEl.firstChild, codeEl);
+    parent.removeChild(codeEl);
+    parent.normalize();
+    return;
+  }
+  if (!range.collapsed) {
+    const code = document.createElement('code');
+    try {
+      range.surroundContents(code);
+    } catch {
+      const frag = range.extractContents();
+      code.appendChild(frag);
+      range.insertNode(code);
+    }
+    const nr = document.createRange();
+    nr.selectNodeContents(code);
+    sel.removeAllRanges();
+    sel.addRange(nr);
+  } else {
+    document.execCommand('insertText', false, 'code');
+  }
+}
+
 function applyMd(kind) {
-  const ta = $('#f-body');
+  const ed = editorEl();
+  if (!ed) return;
   if (kind === 'image') {
     $('#inline-input').click();
     return;
   }
   if (kind === 'youtube') {
-    // Inserts an editable tag on its own line; caret lands inside it
-    // so the user can paste the link and press Enter to finalize.
-    const s = ta.selectionStart ?? ta.value.length;
-    const insert = '\n{{youtube:}}\n';
-    ta.setRangeText(insert, s, ta.selectionEnd ?? s, 'end');
-    ta.focus();
-    const caret = s + insert.indexOf('}}');
-    ta.selectionStart = ta.selectionEnd = caret;
-    syncHighlight();
+    // Editable token paragraph; caret lands inside it so the user can
+    // paste the link and press Enter to finalize into a chip.
+    ed.focus();
+    document.execCommand('insertHTML', false, '<p>{{youtube:}}</p><p><br></p>');
+    const p = [...ed.querySelectorAll('p')].find((x) => x.textContent.includes('{{youtube:}}'));
+    if (p && p.firstChild) {
+      const range = document.createRange();
+      range.setStart(p.firstChild, Math.min('{{youtube:'.length, p.firstChild.length));
+      range.collapse(true);
+      const s2 = getSelection();
+      s2.removeAllRanges();
+      s2.addRange(range);
+    }
+    refreshBodyMarkdown();
     return;
   }
-  const s = ta.selectionStart ?? ta.value.length;
-  const e = ta.selectionEnd ?? ta.value.length;
-  const sel = ta.value.slice(s, e);
-  const isWrapped = (o, c) =>
-    sel.length >= o.length + c.length && sel.startsWith(o) && sel.endsWith(c);
-  // Block operations (h2/list/quote) span whole touched lines.
-  const blockStart = ta.value.lastIndexOf('\n', Math.max(0, s - 1)) + 1;
-  const nlAfter = ta.value.indexOf('\n', e);
-  const blockEnd = nlAfter === -1 ? ta.value.length : nlAfter;
-  const block = ta.value.slice(blockStart, blockEnd);
-  let rep = sel;
-  let from = s;
-  let to = e;
+  const sel = getSelection();
+  if (!sel.rangeCount) return;
+  if (!ed.contains(sel.anchorNode)) ed.focus();
+  const block = closestEditorBlock(sel.anchorNode);
   switch (kind) {
-    case 'bold': {
-      if (!sel) rep = '**bold text**';
-      else if (isWrapped('***', '***')) rep = `*${sel.slice(3, -3)}*`;
-      else if (isWrapped('**_', '_**')) rep = `_${sel.slice(3, -3)}_`;
-      else if (isWrapped('_**', '**_')) rep = `_${sel.slice(3, -3)}_`;
-      else if (isWrapped('**', '**')) rep = sel.slice(2, -2);
-      else rep = `**${sel}**`;
+    case 'bold':
+      document.execCommand('bold');
       break;
-    }
-    case 'italic': {
-      if (!sel) rep = '*italic text*';
-      else if (isWrapped('***', '***')) rep = `**${sel.slice(3, -3)}**`;
-      else if (isWrapped('**_', '_**')) rep = `**${sel.slice(3, -3)}**`;
-      else if (isWrapped('_**', '**_')) rep = `**${sel.slice(3, -3)}**`;
-      else if (isWrapped('*', '*') && !sel.startsWith('**')) rep = sel.slice(1, -1);
-      else if (isWrapped('_', '_') && !sel.startsWith('__')) rep = sel.slice(1, -1);
-      else rep = `*${sel}*`;
+    case 'italic':
+      document.execCommand('italic');
       break;
-    }
-    case 'inlinecode': {
-      if (!sel) rep = '`code`';
-      else if (isWrapped('`', '`') && !sel.startsWith('``')) rep = sel.slice(1, -1);
-      else rep = `\`${sel}\``;
+    case 'inlinecode':
+      toggleInlineCode();
       break;
-    }
     case 'link': {
-      const lm = sel.match(/^\[([^\]]*)\]\(([^)]+)\)$/);
-      if (lm) rep = lm[1];
-      else {
-        const url = prompt('Link URL:', /^https?:/.test(sel) ? sel : 'https://') || 'https://';
-        rep = `[${sel || 'link text'}](${url})`;
-      }
-      break;
-    }
-    case 'h2': {
-      const nl = block.indexOf('\n');
-      const first = nl === -1 ? block : block.slice(0, nl);
-      const rest = nl === -1 ? '' : block.slice(nl);
-      rep = (/^##\s/.test(first) ? first.replace(/^#{1,6}\s+/, '') : `## ${first.replace(/^#{1,6}\s+/, '')}`) + rest;
-      from = blockStart;
-      to = blockEnd;
-      break;
-    }
-    case 'ul': {
-      const lines = block.split('\n');
-      const isUl = (l) => /^\s*[-*]\s+/.test(l);
-      rep = lines.every(isUl)
-        ? lines.map((l) => l.replace(/^(\s*)[-*]\s+/, '$1')).join('\n')
-        : lines.map((l) => (isUl(l) ? l : l.replace(/^(\s*)/, '$1- '))).join('\n');
-      from = blockStart;
-      to = blockEnd;
-      break;
-    }
-    case 'ol': {
-      const lines = block.split('\n');
-      const isOl = (l) => /^\s*\d+\.\s+/.test(l);
-      if (lines.every(isOl)) {
-        rep = lines.map((l) => l.replace(/^(\s*)\d+\.\s+/, '$1')).join('\n');
+      const a = sel.anchorNode?.parentElement?.closest?.('a');
+      if (a && ed.contains(a)) {
+        document.execCommand('unlink');
       } else {
-        let n = 1;
-        rep = lines
-          .map((l) => {
-            const indent = (l.match(/^\s*/) || [''])[0];
-            const content = l.replace(/^\s*(?:[-*]|\d+\.)\s+/, '');
-            return `${indent}${n++}. ${content}`;
-          })
-          .join('\n');
-      }
-      from = blockStart;
-      to = blockEnd;
-      break;
-    }
-    case 'quote': {
-      const lines = block.split('\n');
-      const isQ = (l) => /^\s*>\s?/.test(l);
-      rep = lines.every(isQ)
-        ? lines.map((l) => l.replace(/^(\s*)>\s?/, '$1')).join('\n')
-        : lines.map((l) => (isQ(l) ? l : l.replace(/^(\s*)/, '$1> '))).join('\n');
-      from = blockStart;
-      to = blockEnd;
-      break;
-    }
-    case 'code': {
-      if (sel.startsWith('```')) {
-        rep = sel.replace(/^```[^\n]*\n/, '').replace(/\n```\s*$/, '');
-      } else {
-        rep = `\n\`\`\`\n${sel || 'code'}\n\`\`\`\n`;
+        const url = prompt('Link URL:', 'https://');
+        if (url) {
+          if (!sel.getRangeAt(0).collapsed) {
+            document.execCommand('createLink', false, url);
+          } else {
+            document.execCommand(
+              'insertHTML',
+              false,
+              `<a href="${url.replace(/"/g, '&quot;')}">${url.replace(/</g, '&lt;')}</a>`
+            );
+          }
+        }
       }
       break;
     }
-    case 'hr': rep = '\n\n---\n\n'; break;
+    case 'h2':
+      document.execCommand('formatBlock', false, block?.tagName === 'H2' ? 'P' : 'H2');
+      break;
+    case 'ul':
+      document.execCommand('insertUnorderedList');
+      break;
+    case 'ol':
+      document.execCommand('insertOrderedList');
+      break;
+    case 'quote':
+      document.execCommand('formatBlock', false, block?.tagName === 'BLOCKQUOTE' ? 'P' : 'BLOCKQUOTE');
+      break;
+    case 'code':
+      document.execCommand('formatBlock', false, block?.tagName === 'PRE' ? 'P' : 'PRE');
+      break;
+    case 'hr':
+      document.execCommand('insertHorizontalRule');
+      break;
   }
-  ta.setRangeText(rep, from, to, 'end');
-  ta.focus();
+  refreshBodyMarkdown();
   hideFloatToolbar();
-  syncHighlight();
 }
 
 async function insertInlineImage(file) {
@@ -449,54 +646,36 @@ async function insertInlineImage(file) {
   const path = await stageFile(file);
   const token = `i${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}`;
   inlineFiles.set(token, { path, name: file.name, stagedName: path.split(/[\\/]/).pop() });
-  const ta = $('#f-body');
   const alt = file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ');
-  const md = `\n![${alt}](blogster-inline://${token})\n`;
-  ta.setRangeText(md, ta.selectionStart ?? ta.value.length, ta.selectionEnd ?? ta.value.length, 'end');
-  ta.focus();
-  syncHighlight();
+  const ed = editorEl();
+  if (ed && document.activeElement !== ed) ed.focus();
+  const url = URL.createObjectURL(file);
+  document.execCommand(
+    'insertHTML',
+    false,
+    `<img src="${url}" alt="${alt.replace(/"/g, '&quot;')}" data-token="${token}">`
+  );
+  refreshBodyMarkdown();
 }
 
-// caret pixel position via a mirror div (for the floating toolbar)
-function caretCoords(ta, pos) {
-  const mirror = document.createElement('div');
-  const cs = getComputedStyle(ta);
-  for (const p of ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderLeftWidth', 'width']) {
-    mirror.style[p] = cs[p];
-  }
-  mirror.style.position = 'absolute';
-  mirror.style.visibility = 'hidden';
-  mirror.style.whiteSpace = 'pre-wrap';
-  mirror.style.wordWrap = 'break-word';
-  mirror.style.overflow = 'hidden';
-  mirror.textContent = ta.value.slice(0, pos);
-  const span = document.createElement('span');
-  span.textContent = ta.value.slice(pos) || '.';
-  mirror.appendChild(span);
-  document.body.appendChild(mirror);
-  const x = span.offsetLeft - ta.scrollLeft;
-  const y = span.offsetTop - ta.scrollTop;
-  mirror.remove();
-  return { x, y };
-}
 function maybeShowFloatToolbar() {
-  const ta = $('#f-body');
+  const ed = editorEl();
   const bar = $('#float-toolbar');
-  if (document.activeElement !== ta || ta.selectionStart === ta.selectionEnd) {
+  const sel = getSelection();
+  if (!ed || !sel.rangeCount || sel.isCollapsed || !ed.contains(sel.anchorNode)) {
     bar.hidden = true;
     return;
   }
-  const pos = caretCoords(ta, ta.selectionStart);
-  const wrap = ta.parentElement.getBoundingClientRect();
-  const taRect = ta.getBoundingClientRect();
-  bar.hidden = false; // measure first, then clamp inside the editor
+  const rect = sel.getRangeAt(0).getBoundingClientRect();
+  const wrap = ed.parentElement.getBoundingClientRect();
+  bar.hidden = false; // measure first, then clamp inside the editor wrap
   const bw = bar.offsetWidth || 170;
   const bh = bar.offsetHeight || 36;
-  let left = taRect.left - wrap.left + pos.x;
-  let top = taRect.top - wrap.top + pos.y + 30;
+  let left = rect.left - wrap.left;
+  let top = rect.bottom - wrap.top + 8;
   left = Math.max(4, Math.min(left, wrap.width - bw - 4));
   if (top + bh > wrap.height - 4) {
-    top = Math.max(4, taRect.top - wrap.top + pos.y - bh - 8);
+    top = Math.max(4, rect.top - wrap.top - bh - 8);
   }
   bar.style.left = `${left}px`;
   bar.style.top = `${top}px`;
@@ -509,80 +688,15 @@ function hideFloatToolbar() {
 // The body is a textarea; a highlight <pre> sits behind it mirroring
 // the text. {{youtube:ID}} tokens render as chips exactly 23ch wide
 // (the token's own length) so surrounding text never shifts.
-function findYtToken(text, pos) {
-  const re = /\{\{youtube:([^\n}]*)\}\}/g;
-  let m;
-  while ((m = re.exec(text))) {
-    if (pos >= m.index && pos <= m.index + m[0].length) {
-      return { start: m.index, end: m.index + m[0].length, inner: m[1] };
-    }
-  }
-  return null;
-}
-// Inline markdown rendered in the overlay only (same monospace
-// metrics — styling changes color/weight/style, never advance width,
-// so the transparent textarea caret stays aligned).
-function mdInlineEscaped(h) {
-  h = h.replace(/`([^`\n]+)`/g, '<span class="md-code">$1</span>');
-  h = h.replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, '<span class="md-link">$1</span><span class="md-link-url">]($2)</span>');
-  h = h.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
-  h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  h = h.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-  h = h.replace(/(^|[^\w_])_([^_\n]+)_/g, '$1<em>$2</em>');
-  return h;
-}
-function renderOverlay(seg) {
-  return escapeHtml(seg)
-    .split('\n')
-    .map((line) => {
-      let m;
-      if ((m = line.match(/^(#{1,6}\s)(.*)$/)))
-        return `<span class="md-h">${m[1]}</span><span class="md-hc">${mdInlineEscaped(m[2])}</span>`;
-      if ((m = line.match(/^(&gt;\s?)(.*)$/)))
-        return `<span class="md-quote-marker">${m[1]}</span><span class="md-quote">${mdInlineEscaped(m[2])}</span>`;
-      if ((m = line.match(/^(\s*(?:[-*]|\d+\.)\s)(.*)$/)))
-        return `<span class="md-list-marker">${m[1]}</span>${mdInlineEscaped(m[2])}`;
-      return mdInlineEscaped(line);
-    })
-    .join('\n');
-}
-function syncHighlight() {
-  const ta = $('#f-body');
-  const hl = $('#body-highlight');
-  if (!ta || !hl) return;
-  const text = ta.value;
-  let html = '';
-  let last = 0;
-  const re = /\{\{youtube:([^\n}]*)\}\}/g;
-  let m;
-  let needsFetch = null;
-  while ((m = re.exec(text))) {
-    html += renderOverlay(text.slice(last, m.index));
-    const inner = m[1].trim();
-    if (YT_ID_RE.test(inner)) {
-      const title = ytTitles[inner] || 'YouTube video';
-      html +=
-        `<span class="yt-chip" title="${escapeHtml(title)}">${YT_PLAY_SVG}` +
-        `<span class="yt-chip__title">${escapeHtml(title)}</span></span>`;
-      if (!(inner in ytTitles)) needsFetch = inner;
-    } else {
-      html += `<span class="yt-chip yt-chip--editing">${inner ? escapeHtml(inner) : '▶ paste link + Enter'}</span>`;
-    }
-    last = m.index + m[0].length;
-  }
-  html += renderOverlay(text.slice(last));
-  hl.innerHTML = html + '\n';
-  hl.scrollTop = ta.scrollTop;
-  hl.scrollLeft = ta.scrollLeft;
-  if (needsFetch) {
-    fetchYtTitle(needsFetch).then(() => syncHighlight());
-  }
-}
 async function finalizeYtTokenAtCaret() {
-  const ta = $('#f-body');
-  const tok = findYtToken(ta.value, ta.selectionStart ?? 0);
-  if (!tok) return false;
-  const raw = tok.inner.trim();
+  const ed = editorEl();
+  const sel = getSelection();
+  if (!ed || !sel.rangeCount) return false;
+  const block = closestEditorBlock(sel.anchorNode);
+  if (!block) return false;
+  const m = block.textContent.match(/\{\{youtube:([^\n}]*)\}\}/);
+  if (!m) return false;
+  const raw = m[1].trim();
   if (!raw) {
     toast('Paste a YouTube link into the tag first, then press Enter.');
     return true;
@@ -590,9 +704,10 @@ async function finalizeYtTokenAtCaret() {
   try {
     const r = await invoke('youtube_resolve', { url: raw });
     ytTitles[r.id] = r.title || '';
-    ta.setRangeText(`{{youtube:${r.id}}}`, tok.start, tok.end, 'end');
-    ta.focus();
-    syncHighlight();
+    block.innerHTML = ytChipHtml(r.id, r.title || '');
+    refreshBodyMarkdown();
+    draftDirty = true;
+    scheduleDraftSave();
   } catch (e) {
     toast(String(e), true);
   }
@@ -1118,13 +1233,13 @@ function resetEditor() {
   $('#f-title').value = '';
   $('#f-description').value = '';
   $('#f-link').value = '';
-  $('#f-body').value = '';
+  editorEl().innerHTML = '';
+  bodyMarkdown = '';
   $('#editor-heading').textContent = 'New post';
   $('#btn-publish').textContent = 'Post Blog';
   renderHeroes();
   renderTags();
   updateCounter();
-  syncHighlight();
 }
 async function loadIntoEditor(meta, body) {
   editingSlug = meta.slug;
@@ -1132,7 +1247,6 @@ async function loadIntoEditor(meta, body) {
   $('#f-title').value = meta.title;
   $('#f-description').value = meta.description;
   $('#f-link').value = meta.link || '';
-  $('#f-body').value = body;
   editorTags = [...meta.tags];
   $('#editor-heading').textContent = 'Edit post';
   $('#btn-publish').textContent = 'Update Post';
@@ -1173,10 +1287,10 @@ async function loadIntoEditor(meta, body) {
   inlineFiles.clear();
   currentDraftId = `${meta.slug}-draft`;
   draftDirty = false;
+  await setBodyMarkdown(body);
   renderHeroes();
   renderTags();
   updateCounter();
-  syncHighlight();
   showScreen('editor');
 }
 
@@ -1209,7 +1323,7 @@ async function saveDraftNow() {
       description: $('#f-description').value,
       tags: [...editorTags],
       link: $('#f-link').value,
-      body: $('#f-body').value,
+      body: refreshBodyMarkdown(),
       heroes: heroes.map((h) =>
         h.kind === 'youtube'
           ? { kind: 'youtube', videoId: h.videoId, url: h.url, title: h.title, alt: h.alt, caption: h.caption }
@@ -1244,10 +1358,10 @@ async function applyDraftData(data, draftId) {
   $('#f-title').value = data.title || '';
   $('#f-description').value = data.description || '';
   $('#f-link').value = data.link || '';
-  $('#f-body').value = data.body || '';
   editorTags = [...(data.tags || [])];
   $('#editor-heading').textContent = editingSlug ? 'Edit post' : 'New post';
   $('#btn-publish').textContent = editingSlug ? 'Update Post' : 'Post Blog';
+  heroes = [];
   for (const h of data.heroes || []) {
     if (h.kind === 'youtube') {
       if (h.title && h.videoId) ytTitles[h.videoId] = h.title;
@@ -1283,10 +1397,10 @@ async function applyDraftData(data, draftId) {
     const p = f.absPath || f.path;
     if (p) inlineFiles.set(f.token, { path: p, name: f.name, stagedName: f.filename || null });
   }
+  await setBodyMarkdown(data.body || '');
   renderHeroes();
   renderTags();
   updateCounter();
-  syncHighlight();
   showScreen('editor');
 }
 async function offerDraftsOnStartup() {
@@ -1372,7 +1486,7 @@ async function doPublish(opts = {}) {
     description: $('#f-description').value,
     tags: editorTags,
     link: $('#f-link').value,
-    body: $('#f-body').value,
+    body: refreshBodyMarkdown(),
     draftId: currentDraftId,
     heroMedia: heroes.map((h) =>
       h.kind === 'youtube'
@@ -1650,11 +1764,8 @@ async function init() {
     b.addEventListener('mousedown', (e) => e.preventDefault());
     b.addEventListener('click', () => applyMd(b.dataset.md));
   });
-  const body = $('#f-body');
-  body.addEventListener('mouseup', maybeShowFloatToolbar);
-  body.addEventListener('keyup', maybeShowFloatToolbar);
-  body.addEventListener('blur', () => setTimeout(hideFloatToolbar, 150));
-  body.addEventListener('paste', async (e) => {
+  const ed = editorEl();
+  ed.addEventListener('paste', async (e) => {
     const item = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith('image/'));
     if (item) {
       e.preventDefault();
@@ -1662,14 +1773,22 @@ async function init() {
       if (file) {
         try { await insertInlineImage(file); } catch (err) { toast(String(err), true); }
       }
+      return;
+    }
+    // Plain-text paste only: rich HTML from other apps would break the
+    // Markdown serializer's block model.
+    const text = e.clipboardData?.getData('text/plain') || '';
+    if (text) {
+      e.preventDefault();
+      document.execCommand('insertText', false, text);
     }
   });
   $('#btn-add-video').addEventListener('click', (e) => {
     e.stopPropagation(); // don't let the dropzone open the file picker
     addHeroVideo();
   });
-  body.addEventListener('input', syncHighlight);
-  body.addEventListener('input', () => {
+  ed.addEventListener('input', () => {
+    refreshBodyMarkdown();
     draftDirty = true;
     scheduleDraftSave();
   });
@@ -1679,68 +1798,32 @@ async function init() {
       scheduleDraftSave();
     });
   });
-  body.addEventListener('scroll', () => {
-    const hl = $('#body-highlight');
-    if (hl) {
-      hl.scrollTop = body.scrollTop;
-      hl.scrollLeft = body.scrollLeft;
-    }
-  });
-  body.addEventListener('keydown', async (e) => {
+  ed.addEventListener('keydown', async (e) => {
     if (e.key === 'Escape') {
       hideFloatToolbar();
       return;
     }
     if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey) return;
-    if (findYtToken(body.value, body.selectionStart ?? 0)) {
+    // YouTube token finalize (lists/quotes continue natively).
+    const sel = getSelection();
+    if (!sel.rangeCount) return;
+    const block = closestEditorBlock(sel.anchorNode);
+    if (block && block.textContent && block.textContent.includes('{{youtube:')) {
       e.preventDefault();
       await finalizeYtTokenAtCaret();
-      return;
-    }
-    // List/quote continuation: Enter keeps the marker (numbered lists
-    // increment); Enter on an empty item ends the list/quote.
-    if (body.selectionStart === body.selectionEnd) {
-      const pos = body.selectionStart ?? 0;
-      const ls = body.value.lastIndexOf('\n', Math.max(0, pos - 1)) + 1;
-      const leIdx = body.value.indexOf('\n', pos);
-      const le = leIdx === -1 ? body.value.length : leIdx;
-      const line = body.value.slice(ls, le);
-      const lm = line.match(/^(\s*)([-*]|\d+\.)(\s+)(.*)$/);
-      const qm = !lm && line.match(/^(\s*)>(\s?)(.*)$/);
-      if (lm) {
-        e.preventDefault();
-        const [, indent, mark, spaces, content] = lm;
-        if (content.trim() === '' && pos >= ls + indent.length + mark.length + spaces.length) {
-          body.setRangeText('\n', ls, le, 'end');
-        } else {
-          const next = /^\d+$/.test(mark) ? `${parseInt(mark, 10) + 1}.` : mark;
-          body.setRangeText(`\n${indent}${next}${spaces}`, pos, pos, 'end');
-        }
-        syncHighlight();
-        return;
-      }
-      if (qm) {
-        e.preventDefault();
-        const [, indent, sp, content] = qm;
-        if (content.trim() === '' && pos >= ls + indent.length + 1 + sp.length) {
-          body.setRangeText('\n', ls, le, 'end');
-        } else {
-          body.setRangeText(`\n${indent}>${sp || ' '}`, pos, pos, 'end');
-        }
-        syncHighlight();
-      }
     }
   });
   // Floating toolbar: follow the selection, vanish on click-away,
   // blur, Escape, or textarea scroll (caret coords would go stale).
   document.addEventListener('selectionchange', () => {
-    if (document.activeElement === body) maybeShowFloatToolbar();
+    const s = getSelection();
+    if (s.rangeCount && !s.isCollapsed && editorEl()?.contains(s.anchorNode)) maybeShowFloatToolbar();
     else hideFloatToolbar();
   });
   document.addEventListener('mousedown', (e) => {
-    if (!e.target.closest?.('#float-toolbar') && e.target !== body) hideFloatToolbar();
+    if (!e.target.closest?.('#float-toolbar') && !e.target.closest?.('#f-body-edit')) hideFloatToolbar();
   });
-  body.addEventListener('scroll', hideFloatToolbar);
+  ed.addEventListener('scroll', hideFloatToolbar);
   // Preview: click-to-play YouTube facades (gallery + body embeds)
   $('#screen-preview').addEventListener('click', (e) => {
     const btn = e.target.closest?.('[data-yt-play]');
