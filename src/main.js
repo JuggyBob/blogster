@@ -43,6 +43,7 @@ let ytTitles = {}; // videoId -> title (chip + embed labels)
 let ghAuthed = false;
 let currentDraftId = null;
 let bodyMarkdown = '';
+let selectedSpecialNode = null;
 let draftDirty = false;
 let draftSaveTimer = 0;
 let portableRoot = '';
@@ -325,9 +326,17 @@ function editorEl() {
 }
 function closestEditorBlock(node) {
   const ed = editorEl();
-  let n = node && node.nodeType === 3 ? node.parentElement : node;
+  if (!ed || !node) return null;
+  let n = node.nodeType === 3 ? node.parentElement : node;
   while (n && n.parentNode !== ed) n = n.parentNode;
-  return n && n.parentNode === ed ? n : null;
+  if (n && n.parentNode === ed) return n;
+  // Caret at the editor root (between blocks): use the child at the
+  // anchor offset instead of falling back to the first block.
+  const sel = getSelection();
+  if (sel?.anchorNode === ed && ed.childNodes.length) {
+    return ed.childNodes[Math.min(sel.anchorOffset, ed.childNodes.length - 1)];
+  }
+  return ed.firstElementChild || null;
 }
 function ytChipHtml(id, title) {
   const t = escapeHtml(title || 'YouTube video');
@@ -344,17 +353,28 @@ function serializeInline(node) {
   }
   const tag = node.tagName;
   const inner = [...node.childNodes].map(serializeInline).join('');
+  // Markdown emphasis/link/code can't start or end on whitespace
+  // (flanking rules) — move edge whitespace outside the markers.
+  const wrap = (open, close) => {
+    const lead = inner.match(/^\s+/)?.[0] || '';
+    const trail = inner.match(/\s+$/)?.[0] || '';
+    const core = inner.slice(lead.length, inner.length - trail.length);
+    if (!core) return inner;
+    return `${lead}${open}${core}${close}${trail}`;
+  };
   switch (tag) {
     case 'STRONG':
     case 'B':
-      return `**${inner}**`;
+      return wrap('**', '**');
     case 'EM':
     case 'I':
-      return `*${inner}*`;
+      return wrap('*', '*');
     case 'CODE':
-      return '`' + inner + '`';
+      return wrap('`', '`');
     case 'A':
-      return `[${inner}](${node.getAttribute('href') || ''})`;
+      return inner.trim()
+        ? `[${inner.trim()}](${node.getAttribute('href') || ''})`
+        : inner;
     case 'BR':
       return '\n';
     case 'IMG': {
@@ -368,7 +388,18 @@ function serializeInline(node) {
       return inner;
   }
 }
-const serializeInlineChildren = (node) => [...node.childNodes].map(serializeInline).join('');
+const serializeInlineChildren = (node) => {
+  let out = '';
+  for (const child of node.childNodes) {
+    const piece = serializeInline(child);
+    if (!piece) continue;
+    // Adjacent text/formatted runs with no separator in the DOM
+    // (paste artifacts) would fuse into one word in Markdown.
+    if (out && /[\p{L}\p{N}]$/u.test(out) && /^[\p{L}\p{N}]/u.test(piece)) out += ' ';
+    out += piece;
+  }
+  return out;
+};
 function serializeBlock(node) {
   if (node.nodeType === 3) {
     const t = node.textContent.trim();
@@ -547,29 +578,111 @@ async function setBodyMarkdown(md) {
   ed.innerHTML = markdownToEditorHtml(md, (s) => resolved[s] || s);
   bodyMarkdown = md;
 }
+function placeCaretAt(el, atEnd) {
+  const range = document.createRange();
+  if (atEnd) range.selectNodeContents(el), range.collapse(false);
+  else range.setStart(el, 0), range.collapse(true);
+  const s = getSelection();
+  s.removeAllRanges();
+  s.addRange(range);
+  editorEl().focus();
+}
+function preLineAt(pre, node, offset) {
+  const r = document.createRange();
+  r.selectNodeContents(pre);
+  r.setEnd(node, offset);
+  return r.toString().split('\n').length - 1;
+}
+function exitCodeBlockAtCaret() {
+  const sel = getSelection();
+  if (!sel.rangeCount) return false;
+  const pre = closestEditorBlock(sel.anchorNode);
+  if (!pre || pre.tagName !== 'PRE') return false;
+  const range = sel.getRangeAt(0);
+  const lineIdx = preLineAt(pre, range.startContainer, range.startOffset);
+  const lines = pre.textContent.replace(/\n$/, '').split('\n');
+  const p = document.createElement('p');
+  p.innerHTML = '<br>';
+  pre.after(p);
+  const afterLines = lines.slice(lineIdx + 1);
+  if (afterLines.length) {
+    const pre2 = document.createElement('pre');
+    pre2.textContent = afterLines.join('\n');
+    p.after(pre2);
+    pre.textContent = lines.slice(0, lineIdx + 1).join('\n');
+  }
+  placeCaretAt(p, false);
+  refreshBodyMarkdown();
+  draftDirty = true;
+  scheduleDraftSave();
+  return true;
+}
 function toggleCodeBlock() {
   const ed = editorEl();
   const sel = getSelection();
   if (!ed || !sel.rangeCount) return;
-  const block = closestEditorBlock(sel.anchorNode);
-  if (!block) return;
-  if (block.tagName === 'PRE') {
-    // Unwrap: one <p> per code line (empty lines stay empty paragraphs).
-    const lines = block.textContent.replace(/\n$/, '').split('\n');
-    const frag = document.createDocumentFragment();
-    for (const l of lines) {
-      const p = document.createElement('p');
-      p.textContent = l;
-      if (!l) p.innerHTML = '<br>';
-      frag.appendChild(p);
+  const range = sel.getRangeAt(0);
+  const touched = [];
+  {
+    let n = closestEditorBlock(range.startContainer);
+    const last = closestEditorBlock(range.endContainer);
+    while (n) {
+      touched.push(n);
+      if (n === last) break;
+      n = n.nextElementSibling;
     }
-    block.replaceWith(frag);
+  }
+  if (!touched.length) return;
+  // Collapsed caret inside code: exit the block after the caret line
+  // (like closing a fence) instead of converting everything back.
+  if (range.collapsed && touched[0].tagName === 'PRE') {
+    exitCodeBlockAtCaret();
+    return;
+  }
+  const allPre = touched.every((b) => b.tagName === 'PRE');
+  if (allPre) {
+    // Unwrap only the selected lines: keep PRE fragments outside the
+    // selection, turn selected lines into paragraphs.
+    for (const block of [...touched]) {
+      const lines = block.textContent.replace(/\n$/, '').split('\n');
+      const inBlock = range.intersectsNode(block);
+      if (!inBlock) continue;
+      const sLine =
+        block.contains(range.startContainer) && range.startContainer !== block
+          ? preLineAt(block, range.startContainer, range.startOffset)
+          : 0;
+      const eLine =
+        block.contains(range.endContainer) && range.endContainer !== block
+          ? preLineAt(block, range.endContainer, range.endOffset)
+          : lines.length - 1;
+      const frag = document.createDocumentFragment();
+      const mkPre = (ls) => {
+        if (!ls.length) return;
+        const pre = document.createElement('pre');
+        pre.textContent = ls.join('\n');
+        frag.appendChild(pre);
+      };
+      mkPre(lines.slice(0, sLine));
+      for (const l of lines.slice(sLine, eLine + 1)) {
+        const p = document.createElement('p');
+        p.textContent = l;
+        if (!l) p.innerHTML = '<br>';
+        frag.appendChild(p);
+      }
+      mkPre(lines.slice(eLine + 1));
+      block.replaceWith(frag);
+    }
   } else {
+    const text = touched.map((b) => b.textContent).join('\n');
     const pre = document.createElement('pre');
-    pre.textContent = block.textContent;
-    block.replaceWith(pre);
+    pre.textContent = text;
+    touched[0].replaceWith(pre);
+    for (let i = 1; i < touched.length; i++) touched[i].remove();
+    placeCaretAt(pre, true);
   }
   refreshBodyMarkdown();
+  draftDirty = true;
+  scheduleDraftSave();
 }
 function toggleInlineCode() {
   const ed = editorEl();
@@ -687,6 +800,22 @@ function applyMd(kind) {
     case 'code':
       toggleCodeBlock();
       break;
+    case 'removeNode': {
+      const n = selectedSpecialNode;
+      if (n && ed.contains(n)) {
+        const r = document.createRange();
+        r.selectNode(n);
+        const s = getSelection();
+        s.removeAllRanges();
+        s.addRange(r);
+        document.execCommand('delete');
+        selectedSpecialNode = null;
+        refreshBodyMarkdown();
+        draftDirty = true;
+        scheduleDraftSave();
+      }
+      break;
+    }
     case 'undo':
       document.execCommand('undo');
       break;
@@ -726,6 +855,8 @@ function maybeShowFloatToolbar() {
     bar.hidden = true;
     return;
   }
+  const rm = $('#float-remove');
+  if (rm) rm.hidden = !selectedSpecialNode;
   const rect = sel.getRangeAt(0).getBoundingClientRect();
   const wrap = ed.parentElement.getBoundingClientRect();
   bar.hidden = false; // measure first, then clamp inside the editor wrap
@@ -772,16 +903,44 @@ async function finalizeYtTokenAtCaret() {
   try {
     const r = await invoke('youtube_resolve', { url: raw });
     ytTitles[r.id] = r.title || '';
-    // Replace ONLY the scoping element — never an ancestor's innerHTML.
-    const chip = document.createElement('div');
-    chip.innerHTML = ytChipHtml(r.id, r.title || '');
-    const chipEl = chip.firstElementChild;
-    if (scope.tagName === 'LI') {
-      const list = scope.closest('ul,ol');
-      scope.remove();
-      if (list) list.after(chipEl);
+    const fullText = scope.textContent;
+    const before = fullText.slice(0, m.index).trim();
+    const after = fullText.slice(m.index + m[0].length).trim();
+    if (!before && !after) {
+      // Common case: the whole block is just the token. Replace via
+      // execCommand so the change is undoable.
+      const range = document.createRange();
+      range.selectNode(scope);
+      const s2 = getSelection();
+      s2.removeAllRanges();
+      s2.addRange(range);
+      document.execCommand('insertHTML', false, ytChipHtml(r.id, r.title || ''));
     } else {
-      scope.replaceWith(chipEl);
+      // Token embedded in a text block: preserve surrounding text as
+      // paragraphs around the chip (splitting loses only that
+      // paragraph's inline formatting, never the words).
+      const chip = document.createElement('div');
+      chip.innerHTML = ytChipHtml(r.id, r.title || '');
+      const chipEl = chip.firstElementChild;
+      const frag = document.createDocumentFragment();
+      if (before) {
+        const bp = document.createElement('p');
+        bp.textContent = before;
+        frag.appendChild(bp);
+      }
+      frag.appendChild(chipEl);
+      if (after) {
+        const ap = document.createElement('p');
+        ap.textContent = after;
+        frag.appendChild(ap);
+      }
+      if (scope.tagName === 'LI') {
+        const list = scope.closest('ul,ol');
+        scope.remove();
+        if (list) list.after(frag);
+      } else {
+        scope.replaceWith(frag);
+      }
     }
     refreshBodyMarkdown();
     draftDirty = true;
@@ -816,6 +975,7 @@ const escapeHtml = (s) =>
 function renderInline(text) {
   let t = escapeHtml(text);
   t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
+  t = t.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
   t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   t = t.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
   t = t.replace(/\[([^\]]+)\]\((https?:[^)\s]+|mailto:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
@@ -1170,7 +1330,14 @@ function fillTagFilter() {
 // ------------------------------------------------------------ preview
 async function dataUrlForSitePath(sitePath) {
   const abs = siteRepo.replace(/[\\/]+$/, '') + sitePath;
-  return invoke('read_image_data_url', { path: abs });
+  try {
+    return await invoke('read_image_data_url', { path: abs });
+  } catch {
+    // Local clone is stale (published from another copy/machine):
+    // fall back to the live published asset instead of a broken icon.
+    const base = (settings?.site_url || 'https://juggybob.github.io').replace(/\/+$/, '');
+    return `${base}${sitePath}`;
+  }
 }
 async function openPreview(slug) {
   currentSlug = slug;
@@ -1998,6 +2165,7 @@ async function init() {
     const chip = e.target.closest?.('.yt-chip-block');
     const img = !chip ? e.target.closest?.('img') : null;
     const target = chip || img;
+    selectedSpecialNode = target || null;
     if (!target) return;
     const range = document.createRange();
     range.selectNode(target);
@@ -2014,7 +2182,12 @@ async function init() {
     try {
       const r = await invoke('youtube_resolve', { url });
       ytTitles[r.id] = r.title || '';
-      chip.outerHTML = ytChipHtml(r.id, r.title || '');
+      const range = document.createRange();
+      range.selectNode(chip);
+      const s = getSelection();
+      s.removeAllRanges();
+      s.addRange(range);
+      document.execCommand('insertHTML', false, ytChipHtml(r.id, r.title || ''));
       refreshBodyMarkdown();
       draftDirty = true;
       scheduleDraftSave();
@@ -2068,6 +2241,20 @@ async function init() {
     if (block && block.textContent && block.textContent.includes('{{youtube:')) {
       e.preventDefault();
       await finalizeYtTokenAtCaret();
+      return;
+    }
+    // Enter at the very end of a code block exits it (new paragraph
+    // after, caret there) instead of adding another code line.
+    if (block?.tagName === 'PRE' && sel.isCollapsed) {
+      const preR = document.createRange();
+      preR.selectNodeContents(block);
+      const beforeR = document.createRange();
+      beforeR.setStart(preR.startContainer, preR.startOffset);
+      beforeR.setEnd(sel.anchorNode, sel.anchorOffset);
+      if (beforeR.toString().length >= block.textContent.length) {
+        e.preventDefault();
+        exitCodeBlockAtCaret();
+      }
     }
   });
   // Floating toolbar: follow the selection, vanish on click-away,
@@ -2075,7 +2262,10 @@ async function init() {
   document.addEventListener('selectionchange', () => {
     const s = getSelection();
     if (s.rangeCount && !s.isCollapsed && editorEl()?.contains(s.anchorNode)) maybeShowFloatToolbar();
-    else hideFloatToolbar();
+    else {
+      selectedSpecialNode = null;
+      hideFloatToolbar();
+    }
   });
   document.addEventListener('mousedown', (e) => {
     if (!e.target.closest?.('#float-toolbar') && !e.target.closest?.('#f-body-edit')) hideFloatToolbar();

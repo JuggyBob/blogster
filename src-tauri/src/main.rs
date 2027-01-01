@@ -268,7 +268,7 @@ fn bootstrap(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, Str
         let _ = save_settings(paths, &settings);
     }
     let posts = list_posts(paths);
-    adopt_machine_gh_config(paths);
+    adopt_machine_gh_config(paths, false);
     let gh = gh_status(paths);
     Ok(serde_json::json!({
         "root": path_str(&paths.root),
@@ -287,9 +287,9 @@ fn bootstrap(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, Str
 /// no sign-in yet but the machine-level gh config does (pre-transfer
 /// installs stored it in AppData/credential-store land), copy it over
 /// so exe-only updates don't appear "signed out".
-fn adopt_machine_gh_config(paths: &PortablePaths) {
+fn adopt_machine_gh_config(paths: &PortablePaths, force: bool) {
     let target = paths.settings_dir.join("gh");
-    if target.join("hosts.yml").exists() {
+    if !force && target.join("hosts.yml").exists() {
         return;
     }
     let Some(src) = machine_gh_config_dir() else {
@@ -312,8 +312,10 @@ fn adopt_machine_gh_config(paths: &PortablePaths) {
                     stack.push(p);
                 } else {
                     let name = p.file_name().unwrap_or_default();
-                    let dst = out_dir.join(name);
-                    if !dst.exists() {
+                    let dst = out_dir.join(&name);
+                    let overwrite =
+                        force && name.to_string_lossy() == "hosts.yml";
+                    if !dst.exists() || overwrite {
                         let _ = std::fs::copy(&p, &dst);
                     }
                 }
@@ -322,23 +324,38 @@ fn adopt_machine_gh_config(paths: &PortablePaths) {
     }
 }
 
+fn gh_token_string(gh: &str) -> String {
+    match run_output(gh, &["auth".into(), "token".into()], None) {
+        Ok(out) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+        _ => String::new(),
+    }
+}
+
 fn gh_status(paths: &PortablePaths) -> serde_json::Value {
     let gh = tool_path(paths, "gh");
-    let found = if Path::new(&gh).is_absolute() {
-        Path::new(&gh).is_file()
-    } else {
-        true // PATH lookup; the run below tells us for sure
-    };
-    match run_output(&gh, &["auth".into(), "status".into()], None) {
+    let token_ok = |gh: &str| !gh_token_string(gh).is_empty();
+    let mut out = run_output(&gh, &["auth".into(), "status".into()], None);
+    let mut authed = matches!(&out, Ok(o) if o.status.success()) || token_ok(&gh);
+    if !authed {
+        // Portable config may be empty while the machine-level gh
+        // sign-in exists (pre-GH_CONFIG_DIR installs): adopt forcefully
+        // (overwrite hosts.yml) and re-check once.
+        adopt_machine_gh_config(paths, true);
+        out = run_output(&gh, &["auth".into(), "status".into()], None);
+        authed = matches!(&out, Ok(o) if o.status.success()) || token_ok(&gh);
+    }
+    match out {
         Ok(out) => serde_json::json!({
             "found": true,
-            "authed": out.status.success(),
+            "authed": authed,
             "program": gh,
             "detail": tail_text(&combined(&out), 600),
         }),
         Err(e) => serde_json::json!({
-            "found": found && false,
-            "authed": false,
+            "found": false,
+            "authed": authed,
             "program": gh,
             "detail": e,
         }),
@@ -1815,9 +1832,20 @@ fn run_tts(
         let piper_bin = if !settings.piper_path.trim().is_empty() {
             PathBuf::from(settings.piper_path.trim())
         } else {
-            paths
-                .tool_path("piper")
-                .unwrap_or_else(|| paths.bin_dir.join("piper").join("piper"))
+            // Prefer the original zip layout (exe + DLLs together in
+            // bin/piper/piper/), then the flattened layout — the DLLs
+            // must sit beside the exe or Windows refuses to start it.
+            let nested = paths.bin_dir.join("piper").join("piper").join("piper.exe");
+            let nested_unix = paths.bin_dir.join("piper").join("piper").join("piper");
+            if nested.is_file() {
+                nested
+            } else if nested_unix.is_file() {
+                nested_unix
+            } else {
+                paths
+                    .tool_path("piper")
+                    .unwrap_or_else(|| paths.bin_dir.join("piper").join("piper"))
+            }
         };
         if !piper_bin.is_file() {
             errors.push("Piper TTS not found in bin/piper/ (see bin/README.md).".into());
