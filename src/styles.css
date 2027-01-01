@@ -159,13 +159,14 @@ select option { color: var(--ink); background: var(--bg-raised); }
 /* ---------- drafts prompt ---------- */
 .draft-list { display: flex; flex-direction: column; gap: 0.6rem; margin-top: 0.8rem; }
 .draft-row {
-  display: flex; align-items: center; gap: 0.7rem;
+  display: flex; flex-direction: column;
   border: 1px solid var(--line); border-radius: 12px;
-  padding: 0.7rem 0.85rem; background: var(--bg-sunken);
+  padding: 0.8rem 0.95rem; background: var(--bg-sunken);
 }
-.draft-row__info { flex: 1; min-width: 0; }
+.draft-row__info { min-width: 0; }
+.draft-row__actions { display: flex; gap: 0.6rem; justify-content: flex-end; margin-top: 0.7rem; }
 .draft-row__title { display: block; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.draft-row__meta { display: block; color: var(--faint); font-size: 0.78rem; font-family: var(--font-mono); margin-top: 0.15rem; }
+.draft-row__meta { display: block; color: var(--faint); font-size: 0.78rem; font-family: var(--font-mono); margin-top: 0.15rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 textarea { resize: vertical; line-height: 1.55; }
 ::selection { background: var(--accent); color: #fff; }
 /* Author display rules on classes must never override the hidden
@@ -371,7 +372,7 @@ body.sidebar-collapsed #sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
   outline: none; caret-color: var(--ink-strong);
   word-wrap: break-word;
 }
-.editor-editable:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.editor-editable:focus { border-color: var(--accent); }
 .editor-editable:empty::before {
   content: attr(data-placeholder); color: var(--faint); pointer-events: none;
 }

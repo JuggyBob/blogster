@@ -205,6 +205,41 @@ fn run_output_timeout(
     })
 }
 
+/// One-line summary of an ffmpeg failure (last Error line, capped) —
+/// full version banners in toasts help nobody.
+fn ffmpeg_error_summary(text: &str) -> String {
+    for line in text.lines().rev() {
+        let l = line.trim();
+        if l.to_lowercase().contains("error") && l.len() > 12 {
+            return l.chars().take(300).collect();
+        }
+    }
+    tail_text(text, 300)
+}
+
+/// Resolve a staged file path, falling back to the current draft's
+/// images/ folder by basename. Covers drafts renamed after staging
+/// (untitled-draft -> <title>-draft), which strand absolute paths.
+fn resolve_staged(paths: &PortablePaths, draft_id: Option<&str>, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.exists() {
+        return p;
+    }
+    if let Some(did) = draft_id {
+        if let Some(name) = Path::new(raw).file_name() {
+            let cand = paths
+                .drafts_dir
+                .join(slugify(did))
+                .join("images")
+                .join(name);
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    p
+}
+
 fn tail_text(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
@@ -233,6 +268,7 @@ fn bootstrap(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, Str
         let _ = save_settings(paths, &settings);
     }
     let posts = list_posts(paths);
+    adopt_machine_gh_config(paths);
     let gh = gh_status(paths);
     Ok(serde_json::json!({
         "root": path_str(&paths.root),
@@ -245,6 +281,45 @@ fn bootstrap(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, Str
         "pythonPath": resolved_python(paths, &settings),
         "firstRun": first_run,
     }))
+}
+
+/// One-time adoption: if the portable gh config (GH_CONFIG_DIR) has
+/// no sign-in yet but the machine-level gh config does (pre-transfer
+/// installs stored it in AppData/credential-store land), copy it over
+/// so exe-only updates don't appear "signed out".
+fn adopt_machine_gh_config(paths: &PortablePaths) {
+    let target = paths.settings_dir.join("gh");
+    if target.join("hosts.yml").exists() {
+        return;
+    }
+    let Some(src) = machine_gh_config_dir() else {
+        return;
+    };
+    if !src.join("hosts.yml").is_file() {
+        return;
+    }
+    let mut stack = vec![src];
+    while let Some(dir) = stack.pop() {
+        let rel = dir
+            .strip_prefix(machine_gh_config_dir().unwrap_or_default())
+            .unwrap_or(Path::new(""));
+        let out_dir = target.join(rel);
+        let _ = std::fs::create_dir_all(&out_dir);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let name = p.file_name().unwrap_or_default();
+                    let dst = out_dir.join(name);
+                    if !dst.exists() {
+                        let _ = std::fs::copy(&p, &dst);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn gh_status(paths: &PortablePaths) -> serde_json::Value {
@@ -1139,7 +1214,7 @@ fn convert_to_webp(paths: &PortablePaths, input: &Path, output: &Path) -> Result
         return Err(format!(
             "Image conversion failed for {}:\n{}",
             input.display(),
-            tail_text(&combined(&out), 900)
+            ffmpeg_error_summary(&combined(&out))
         ));
     }
     Ok(())
@@ -1249,7 +1324,7 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
     for m in payload.hero_media.iter().filter(|m| m.kind == "image") {
         img_seq += 1;
         let path = m.path.as_deref().unwrap_or("");
-        let src = PathBuf::from(path);
+        let src = resolve_staged(paths, payload.draft_id.as_deref(), path);
         if !src.exists() {
             return Err(format!("Staged hero image missing: {path}"));
         }
@@ -1305,7 +1380,11 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
         }
         img_seq += 1;
         let out = img_dir.join(format!("hero-{img_seq}.webp"));
-        convert_to_webp(paths, Path::new(m.path.as_deref().unwrap_or("")), &out)?;
+        convert_to_webp(
+            paths,
+            &resolve_staged(paths, payload.draft_id.as_deref(), m.path.as_deref().unwrap_or("")),
+            &out,
+        )?;
         let site_path = format!("/img/announcements/{slug}/hero-{img_seq}.webp");
         webp_by_media.insert(idx, site_path.clone());
         hero_webp.push(site_path);
@@ -1314,7 +1393,11 @@ fn publish_impl(paths: &PortablePaths, payload: PublishPayload) -> Result<Publis
     let mut body = payload.body.clone();
     for (i, inf) in payload.inline_files.iter().enumerate() {
         let out = img_dir.join(format!("inline-{}.webp", i + 1));
-        convert_to_webp(paths, Path::new(&inf.path), &out)?;
+        convert_to_webp(
+            paths,
+            &resolve_staged(paths, payload.draft_id.as_deref(), &inf.path),
+            &out,
+        )?;
         let site_path = format!("/img/announcements/{slug}/inline-{}.webp", i + 1);
         body = body.replace(&format!("blogster-inline://{}", inf.token), &site_path);
     }

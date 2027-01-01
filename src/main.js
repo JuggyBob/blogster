@@ -372,39 +372,58 @@ const serializeInlineChildren = (node) => [...node.childNodes].map(serializeInli
 function serializeBlock(node) {
   if (node.nodeType === 3) {
     const t = node.textContent.trim();
-    return t ? [t] : [];
+    return t ? { kind: 'para', text: t } : null;
   }
-  if (node.nodeType !== 1) return [];
+  if (node.nodeType !== 1) return null;
   if (node.classList?.contains('yt-chip-block')) {
-    return [`{{youtube:${node.dataset?.videoId || ''}}}`];
+    return { kind: 'youtube', text: `{{youtube:${node.dataset?.videoId || ''}}}` };
   }
   const tag = node.tagName;
   if (tag === 'PRE') {
-    return ['```\n' + node.textContent.replace(/\n$/, '') + '\n```'];
+    return { kind: 'pre', text: '```\n' + node.textContent.replace(/\n$/, '') + '\n```' };
   }
   if (/^H[1-6]$/.test(tag)) {
-    return ['#'.repeat(+tag[1]) + ' ' + serializeInlineChildren(node).trim()];
+    return { kind: 'h', text: '#'.repeat(+tag[1]) + ' ' + serializeInlineChildren(node).trim() };
   }
   if (tag === 'BLOCKQUOTE') {
     const txt = serializeInlineChildren(node).trim();
-    return [txt.split('\n').map((l) => (l.trim() ? `> ${l}` : '>')).join('\n')];
+    return { kind: 'blockquote', text: txt.split('\n').map((l) => (l.trim() ? `> ${l}` : '>')).join('\n') };
   }
   if (tag === 'UL' || tag === 'OL') {
     const items = [...node.querySelectorAll(':scope > li')].map((li, i) =>
       (tag === 'OL' ? `${i + 1}. ` : '- ') + serializeInlineChildren(li).trim()
     );
-    return [items.join('\n')];
+    return { kind: 'list', text: items.join('\n') };
   }
-  if (tag === 'HR') return ['---'];
+  if (tag === 'HR') return { kind: 'hr', text: '---' };
   const t = serializeInlineChildren(node).trim();
-  return t ? [t] : [];
+  if (!t) return { kind: 'empty', text: '' };
+  return { kind: 'para', text: t };
 }
 function serializeEditor() {
   const ed = editorEl();
   if (!ed) return bodyMarkdown || '';
   const blocks = [];
-  for (const child of ed.childNodes) blocks.push(...serializeBlock(child));
-  return blocks.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+  for (const child of ed.childNodes) {
+    const b = serializeBlock(child);
+    if (b) blocks.push(b);
+  }
+  // Soft joins between plain paragraphs (single newline = Markdown
+  // softbreak, restores as one flowing paragraph); hard joins around
+  // headings/lists/pre/quotes/hr/chips and at empty paragraphs.
+  const HARD = new Set(['h', 'pre', 'hr', 'blockquote', 'list', 'youtube']);
+  let out = '';
+  blocks.forEach((b, i) => {
+    if (i === 0) {
+      out = b.text;
+      return;
+    }
+    const prev = blocks[i - 1];
+    const blank =
+      b.kind === 'empty' || prev.kind === 'empty' || HARD.has(b.kind) || HARD.has(prev.kind);
+    out += (blank ? '\n\n' : '\n') + b.text;
+  });
+  return out.replace(/\n{3,}/g, '\n\n').trim();
 }
 function refreshBodyMarkdown() {
   bodyMarkdown = serializeEditor();
@@ -528,6 +547,30 @@ async function setBodyMarkdown(md) {
   ed.innerHTML = markdownToEditorHtml(md, (s) => resolved[s] || s);
   bodyMarkdown = md;
 }
+function toggleCodeBlock() {
+  const ed = editorEl();
+  const sel = getSelection();
+  if (!ed || !sel.rangeCount) return;
+  const block = closestEditorBlock(sel.anchorNode);
+  if (!block) return;
+  if (block.tagName === 'PRE') {
+    // Unwrap: one <p> per code line (empty lines stay empty paragraphs).
+    const lines = block.textContent.replace(/\n$/, '').split('\n');
+    const frag = document.createDocumentFragment();
+    for (const l of lines) {
+      const p = document.createElement('p');
+      p.textContent = l;
+      if (!l) p.innerHTML = '<br>';
+      frag.appendChild(p);
+    }
+    block.replaceWith(frag);
+  } else {
+    const pre = document.createElement('pre');
+    pre.textContent = block.textContent;
+    block.replaceWith(pre);
+  }
+  refreshBodyMarkdown();
+}
 function toggleInlineCode() {
   const ed = editorEl();
   const sel = getSelection();
@@ -568,18 +611,29 @@ function applyMd(kind) {
     return;
   }
   if (kind === 'youtube') {
-    // Editable token paragraph; caret lands inside it so the user can
-    // paste the link and press Enter to finalize into a chip.
+    // Editable token paragraph inserted AFTER the current block
+    // (never via insertHTML into the caret's container, which can
+    // split/truncate nested structures). Caret lands inside it so
+    // the user can paste the link and press Enter to finalize.
     ed.focus();
-    document.execCommand('insertHTML', false, '<p>{{youtube:}}</p><p><br></p>');
-    const p = [...ed.querySelectorAll('p')].find((x) => x.textContent.includes('{{youtube:}}'));
-    if (p && p.firstChild) {
+    const p = document.createElement('p');
+    p.textContent = '{{youtube:}}';
+    const sel0 = getSelection();
+    const cur = sel0.rangeCount ? closestEditorBlock(sel0.anchorNode) : null;
+    if (cur && cur.parentNode === ed && !cur.classList?.contains('yt-chip-block')) {
+      cur.after(p);
+    } else {
+      ed.appendChild(p);
+    }
+    const after = document.createElement('p');
+    after.innerHTML = '<br>';
+    p.after(after);
+    if (p.firstChild) {
       const range = document.createRange();
       range.setStart(p.firstChild, Math.min('{{youtube:'.length, p.firstChild.length));
       range.collapse(true);
-      const s2 = getSelection();
-      s2.removeAllRanges();
-      s2.addRange(range);
+      sel0.removeAllRanges();
+      sel0.addRange(range);
     }
     refreshBodyMarkdown();
     return;
@@ -631,7 +685,13 @@ function applyMd(kind) {
       document.execCommand('formatBlock', false, block?.tagName === 'BLOCKQUOTE' ? 'P' : 'BLOCKQUOTE');
       break;
     case 'code':
-      document.execCommand('formatBlock', false, block?.tagName === 'PRE' ? 'P' : 'PRE');
+      toggleCodeBlock();
+      break;
+    case 'undo':
+      document.execCommand('undo');
+      break;
+    case 'redo':
+      document.execCommand('redo');
       break;
     case 'hr':
       document.execCommand('insertHorizontalRule');
@@ -692,9 +752,17 @@ async function finalizeYtTokenAtCaret() {
   const ed = editorEl();
   const sel = getSelection();
   if (!ed || !sel.rangeCount) return false;
-  const block = closestEditorBlock(sel.anchorNode);
-  if (!block) return false;
-  const m = block.textContent.match(/\{\{youtube:([^\n}]*)\}\}/);
+  const anchor = sel.anchorNode;
+  if (!anchor || !ed.contains(anchor)) return false;
+  const startEl = anchor.nodeType === 3 ? anchor.parentElement : anchor;
+  const scope =
+    startEl?.closest?.('p,li,h1,h2,h3,h4,h5,h6,pre,blockquote') || closestEditorBlock(anchor);
+  if (!scope) return false;
+  if (scope.tagName === 'PRE') {
+    toast("YouTube tags can't live inside a code block — move it out first.");
+    return true;
+  }
+  const m = scope.textContent.match(/\{\{youtube:([^\n}]*)\}\}/);
   if (!m) return false;
   const raw = m[1].trim();
   if (!raw) {
@@ -704,7 +772,17 @@ async function finalizeYtTokenAtCaret() {
   try {
     const r = await invoke('youtube_resolve', { url: raw });
     ytTitles[r.id] = r.title || '';
-    block.innerHTML = ytChipHtml(r.id, r.title || '');
+    // Replace ONLY the scoping element — never an ancestor's innerHTML.
+    const chip = document.createElement('div');
+    chip.innerHTML = ytChipHtml(r.id, r.title || '');
+    const chipEl = chip.firstElementChild;
+    if (scope.tagName === 'LI') {
+      const list = scope.closest('ul,ol');
+      scope.remove();
+      if (list) list.after(chipEl);
+    } else {
+      scope.replaceWith(chipEl);
+    }
     refreshBodyMarkdown();
     draftDirty = true;
     scheduleDraftSave();
@@ -1315,7 +1393,21 @@ async function saveDraftNow() {
       const desired = await invoke('draft_id_for_title', { title });
       if (desired && desired !== currentDraftId) {
         try {
-          currentDraftId = await invoke('rename_draft', { oldId: currentDraftId, newId: desired });
+          const oldId = currentDraftId;
+          currentDraftId = await invoke('rename_draft', { oldId, newId: desired });
+          // Staged file paths still point into the old folder — recut
+          // the drafts/<id>/ segment to the new name.
+          const rewrite = (p) => {
+            if (!p) return p;
+            const m = p.match(/^(.*[\/]drafts[\/])[^\/]+([\/].*)$/);
+            return m ? m[1] + currentDraftId + m[2] : p;
+          };
+          heroes.forEach((h) => {
+            if (h.kind === 'image' && h.path) h.path = rewrite(h.path);
+          });
+          inlineFiles.forEach((v) => {
+            v.path = rewrite(v.path);
+          });
         } catch {}
       }
     }
@@ -1453,7 +1545,10 @@ async function offerDraftsOnStartup() {
         toast(String(e), true);
       }
     });
-    row.append(info, cont, disc);
+    const actions = document.createElement('span');
+    actions.className = 'draft-row__actions';
+    actions.append(cont, disc);
+    row.append(info, actions);
     list.appendChild(row);
   });
   modal.hidden = false;
@@ -1897,6 +1992,36 @@ async function init() {
     b.addEventListener('click', () => applyMd(b.dataset.md));
   });
   const ed = editorEl();
+  // Click selects chips/images as whole nodes (Delete removes them);
+  // double-click a chip to change its URL.
+  ed.addEventListener('click', (e) => {
+    const chip = e.target.closest?.('.yt-chip-block');
+    const img = !chip ? e.target.closest?.('img') : null;
+    const target = chip || img;
+    if (!target) return;
+    const range = document.createRange();
+    range.selectNode(target);
+    const s = getSelection();
+    s.removeAllRanges();
+    s.addRange(range);
+    hideFloatToolbar();
+  });
+  ed.addEventListener('dblclick', async (e) => {
+    const chip = e.target.closest?.('.yt-chip-block');
+    if (!chip) return;
+    const url = prompt('YouTube link for this embed:', ytWatchUrl(chip.dataset.videoId || ''));
+    if (!url) return;
+    try {
+      const r = await invoke('youtube_resolve', { url });
+      ytTitles[r.id] = r.title || '';
+      chip.outerHTML = ytChipHtml(r.id, r.title || '');
+      refreshBodyMarkdown();
+      draftDirty = true;
+      scheduleDraftSave();
+    } catch (err) {
+      toast(String(err), true);
+    }
+  });
   ed.addEventListener('paste', async (e) => {
     const item = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith('image/'));
     if (item) {

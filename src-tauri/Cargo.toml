@@ -1,6 +1,6 @@
 [package]
 name = "blogster"
-version = "0.3.9"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 description = "Blogster — portable Tauri shell for the JuggyBob Journal"
